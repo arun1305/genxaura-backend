@@ -1,35 +1,40 @@
 import {
-  Controller, Get, Post, Delete, Body, Param, UseGuards, BadRequestException,
+  Controller, Get, Post, Delete, Body, Param, UseGuards, UseInterceptors, UploadedFile,
+  ParseFilePipe, MaxFileSizeValidator, FileTypeValidator,
 } from '@nestjs/common';
-import { VerificationService } from './verification.service';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { VerificationService, ID_TYPES } from './verification.service';
 import { JwtAuthGuard } from '../../guards/jwt-auth.guard';
-import { CurrentUser } from '../../decorators/public.decorator';
-import { IsString, IsOptional, IsNumber, Min, Max } from 'class-validator';
+import { CurrentUser, Public } from '../../decorators/public.decorator';
+import { IsString, IsOptional, IsNumber, Min, Max, IsIn, MaxLength, IsLatitude, IsLongitude } from 'class-validator';
 
-class LivenessDto {
-  @IsString()
-  selfieUrl: string;
-}
+const imageFilePipe = () =>
+  new ParseFilePipe({
+    validators: [
+      new MaxFileSizeValidator({ maxSize: 10 * 1024 * 1024 }), // 10MB
+      new FileTypeValidator({ fileType: /^image\/(jpe?g|png|webp)$/ }),
+    ],
+  });
 
 class IDVerificationDto {
-  @IsString()
-  idDocumentUrl: string;
-
-  @IsString()
-  idType: string; // 'passport' | 'drivers_license' | 'national_id'
+  @IsIn(ID_TYPES as unknown as string[])
+  idType: string;
 }
 
 class EmergencyShareDto {
   @IsString()
   @IsOptional()
+  @MaxLength(200)
   dateVenueName?: string;
 
   @IsString()
   @IsOptional()
+  @MaxLength(300)
   dateVenueAddress?: string;
 
   @IsString()
   @IsOptional()
+  @MaxLength(100)
   matchPersonName?: string;
 
   @IsNumber()
@@ -40,14 +45,15 @@ class EmergencyShareDto {
 }
 
 class UpdateLocationDto {
-  @IsNumber()
+  @IsLatitude()
   lat: number;
 
-  @IsNumber()
+  @IsLongitude()
   lng: number;
 
   @IsString()
   @IsOptional()
+  @MaxLength(300)
   address?: string;
 }
 
@@ -62,35 +68,34 @@ export class VerificationController {
     return { success: true, data: status };
   }
 
+  // Multipart: field `selfie`
   @Post('liveness')
-  async submitLiveness(@CurrentUser('_id') userId: string, @Body() dto: LivenessDto) {
-    try {
-      const result = await this.verificationService.submitLivenessCheck(userId, dto.selfieUrl);
-      return { success: true, data: result };
-    } catch (err) {
-      throw new BadRequestException(err.message);
-    }
+  @UseInterceptors(FileInterceptor('selfie'))
+  async submitLiveness(
+    @CurrentUser('_id') userId: string,
+    @UploadedFile(imageFilePipe()) file: Express.Multer.File,
+  ) {
+    const result = await this.verificationService.submitLivenessCheck(userId, file);
+    return { success: true, data: result };
   }
 
+  // Multipart: fields `document` + `idType`
   @Post('id')
-  async submitID(@CurrentUser('_id') userId: string, @Body() dto: IDVerificationDto) {
-    try {
-      const result = await this.verificationService.submitIDVerification(userId, dto.idDocumentUrl, dto.idType);
-      return { success: true, data: result };
-    } catch (err) {
-      throw new BadRequestException(err.message);
-    }
+  @UseInterceptors(FileInterceptor('document'))
+  async submitID(
+    @CurrentUser('_id') userId: string,
+    @Body() dto: IDVerificationDto,
+    @UploadedFile(imageFilePipe()) file: Express.Multer.File,
+  ) {
+    const result = await this.verificationService.submitIDVerification(userId, file, dto.idType);
+    return { success: true, data: result };
   }
 
   // Emergency Share
   @Post('emergency-share')
   async createShare(@CurrentUser('_id') userId: string, @Body() dto: EmergencyShareDto) {
-    try {
-      const result = await this.verificationService.createEmergencyShare(userId, dto);
-      return { success: true, data: result };
-    } catch (err) {
-      throw new BadRequestException(err.message);
-    }
+    const result = await this.verificationService.createEmergencyShare(userId, dto);
+    return { success: true, data: result };
   }
 
   @Get('emergency-share/active')
@@ -111,14 +116,11 @@ export class VerificationController {
     return { success: true };
   }
 
-  // Public endpoint — no auth guard
+  // Public: opened by the trusted contact, who has no account
+  @Public()
   @Get('emergency-share/view/:token')
   async viewShare(@Param('token') token: string) {
-    try {
-      const share = await this.verificationService.getEmergencyShare(token);
-      return { success: true, data: share };
-    } catch (err) {
-      throw new BadRequestException('Share not found or expired');
-    }
+    const share = await this.verificationService.getEmergencyShare(token);
+    return { success: true, data: share };
   }
 }

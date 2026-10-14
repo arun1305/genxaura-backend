@@ -3,13 +3,11 @@
  * ─────────────────────────────────────────────────────────────────────────────
  * Creates a default admin user + matching profile if they don't already exist.
  *
- * Usage:
- *   cd apps/backend
- *   npx ts-node -r tsconfig-paths/register src/scripts/seed-admin.ts
+ * Usage (credentials come from the environment — never commit them):
+ *   ADMIN_EMAIL=ops@example.com ADMIN_PASSWORD='<strong password>' npm run seed:admin
  *
- * Admin credentials:
- *   Email    : admin@genxaura.com
- *   Password : GenXAura@Admin2024
+ * ADMIN_PASSWORD must be at least 12 characters. Re-running with an existing
+ * email only ensures the isAdmin flag; it does not change the password.
  * ─────────────────────────────────────────────────────────────────────────────
  */
 
@@ -19,8 +17,8 @@ import * as bcrypt from 'bcrypt';
 const MONGODB_URI =
   process.env.MONGODB_URI || 'mongodb://localhost:27017/genxaura';
 
-const ADMIN_EMAIL    = 'admin@genxaura.com';
-const ADMIN_PASSWORD = 'GenXAura@Admin2024';
+const ADMIN_EMAIL    = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 
 // ── Minimal User schema (mirrors user.schema.ts) ──────────────────────────
 interface IUser extends Document {
@@ -72,7 +70,7 @@ const ProfileSchema = new Schema<IProfile>(
   {
     userId:              { type: Schema.Types.ObjectId, ref: 'User', required: true, unique: true },
     name:                { type: String, default: 'Admin' },
-    isOnboarded:         { type: Boolean, default: true },
+    isOnboarded:         { type: Boolean, default: false },
     lastActive:          { type: Date, default: Date.now },
     isLivenessVerified:  { type: Boolean, default: false },
     isIdVerified:        { type: Boolean, default: false },
@@ -83,6 +81,13 @@ const ProfileSchema = new Schema<IProfile>(
 async function seed() {
   console.log('\n🌱  GenXAura Admin Seeder');
   console.log('─'.repeat(50));
+
+  if (!ADMIN_EMAIL || !ADMIN_EMAIL.includes('@')) {
+    throw new Error('Set ADMIN_EMAIL to the admin account email');
+  }
+  if (ADMIN_PASSWORD.length < 12) {
+    throw new Error('Set ADMIN_PASSWORD (at least 12 characters)');
+  }
 
   await mongoose.connect(MONGODB_URI);
   console.log('✅  MongoDB connected');
@@ -101,13 +106,7 @@ async function seed() {
       console.log('ℹ️   Admin user already exists — nothing to do');
     }
 
-    console.log('\n┌─────────────────────────────────────────┐');
-    console.log('│           Admin Login Details            │');
-    console.log('├─────────────────────────────────────────┤');
-    console.log(`│  URL      : http://localhost:3001        │`);
-    console.log(`│  Email    : ${ADMIN_EMAIL}    │`);
-    console.log(`│  Password : ${ADMIN_PASSWORD}  │`);
-    console.log('└─────────────────────────────────────────┘\n');
+    console.log(`ℹ️   Admin account: ${ADMIN_EMAIL}`);
     await mongoose.disconnect();
     return;
   }
@@ -130,18 +129,12 @@ async function seed() {
   await ProfileModel.create({
     userId:      adminUser._id,
     name:        'GenXAura Admin',
-    isOnboarded: true,
+    isOnboarded: false,
     lastActive:  new Date(),
   });
   console.log('✅  Admin profile created');
 
-  console.log('\n┌─────────────────────────────────────────┐');
-  console.log('│           Admin Login Details            │');
-  console.log('├─────────────────────────────────────────┤');
-  console.log(`│  URL      : http://localhost:3001        │`);
-  console.log(`│  Email    : ${ADMIN_EMAIL}    │`);
-  console.log(`│  Password : ${ADMIN_PASSWORD}  │`);
-  console.log('└─────────────────────────────────────────┘\n');
+  console.log(`ℹ️   Admin account: ${ADMIN_EMAIL} (password from ADMIN_PASSWORD)`);
 
   await mongoose.disconnect();
   console.log('✅  Done\n');

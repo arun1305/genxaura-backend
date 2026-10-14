@@ -72,7 +72,7 @@ export class ProfileController {
       new ParseFilePipe({
         validators: [
           new MaxFileSizeValidator({ maxSize: 10 * 1024 * 1024 }), // 10MB
-          new FileTypeValidator({ fileType: /(jpg|jpeg|png|webp)/ }),
+          new FileTypeValidator({ fileType: /^image\/(jpe?g|png|webp)$/ }),
         ],
       }),
     )
@@ -107,8 +107,11 @@ export class ProfileController {
   }
 
   @Get(':userId')
-  async getProfile(@Param('userId') userId: string) {
-    const profile = await this.profileService.getProfileByUserId(userId);
+  async getProfile(
+    @CurrentUser('_id') viewerId: string,
+    @Param('userId') userId: string,
+  ) {
+    const profile = await this.profileService.getProfileByUserId(viewerId, userId);
     return { success: true, data: profile };
   }
 }

@@ -1,5 +1,5 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
-import { Document, Types } from 'mongoose';
+import { Document, Schema as MongooseSchema, Types } from 'mongoose';
 
 export type ProfileDocument = Profile & Document;
 
@@ -69,7 +69,7 @@ class Preferences {
 
 @Schema({ timestamps: true, collection: 'profiles' })
 export class Profile {
-  @Prop({ type: Types.ObjectId, ref: 'User', required: true, unique: true })
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: true, unique: true })
   userId: Types.ObjectId;
 
   @Prop({ trim: true, maxlength: 50 })
@@ -117,5 +117,4 @@ export const ProfileSchema = SchemaFactory.createForClass(Profile);
 
 // Geospatial index for location queries
 ProfileSchema.index({ 'location': '2dsphere' });
-ProfileSchema.index({ userId: 1 });
 ProfileSchema.index({ isOnboarded: 1 });

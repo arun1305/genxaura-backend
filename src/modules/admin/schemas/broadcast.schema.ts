@@ -1,5 +1,5 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
-import { Document, Types } from 'mongoose';
+import { Document, Schema as MongooseSchema, Types } from 'mongoose';
 
 export type BroadcastDocument = Broadcast & Document;
 
@@ -35,7 +35,7 @@ export class Broadcast {
   @Prop({ type: String, enum: BroadcastStatus, default: BroadcastStatus.DRAFT })
   status: BroadcastStatus;
 
-  @Prop({ type: Types.ObjectId, ref: 'User', required: true })
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: true })
   createdBy: Types.ObjectId;
 
   @Prop()

@@ -3,12 +3,40 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { User, UserDocument } from '../user/schemas/user.schema';
 import { Profile, ProfileDocument } from '../profile/schemas/profile.schema';
-import { Report, ReportDocument, ReportStatus } from '../moderation/schemas/report.schema';
+import {
+  Report,
+  ReportDocument,
+  ReportStatus,
+  OPEN_REPORT_STATUSES,
+  RESOLVED_REPORT_STATUSES,
+  SEVERITY_RANK_STAGE,
+} from '../moderation/schemas/report.schema';
 import { Subscription, SubscriptionDocument, SubscriptionTier } from '../subscription/schemas/subscription.schema';
 import { Swipe, SwipeDocument, SwipeType } from '../swipe/schemas/swipe.schema';
 import { Match, MatchDocument } from '../match/schemas/match.schema';
 import { Message, MessageDocument } from '../chat/schemas/message.schema';
 import { Broadcast, BroadcastDocument, BroadcastStatus } from './schemas/broadcast.schema';
+import { ModerationService } from '../moderation/moderation.service';
+import { isBanActive } from '../../common/utils/account-status';
+
+/** Fields that must never leave the API, even to admins. */
+const SECRET_USER_FIELDS = '-password -refreshToken -fcmToken';
+
+const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+export type AdminUserStatus = 'active' | 'suspended' | 'banned' | 'shadow_banned' | 'deactivated';
+
+function userStatus(u: any): AdminUserStatus {
+  if (u.isActive === false) return 'deactivated';
+  if (isBanActive(u)) return u.banExpiresAt ? 'suspended' : 'banned';
+  if (u.isShadowBanned) return 'shadow_banned';
+  return 'active';
+}
+
+const clampPaging = (page: number, limit: number) => ({
+  page: Math.max(1, page || 1),
+  limit: Math.min(100, Math.max(1, limit || 20)),
+});
 
 @Injectable()
 export class AdminService {
@@ -21,13 +49,17 @@ export class AdminService {
     @InjectModel(Match.name) private readonly matchModel: Model<MatchDocument>,
     @InjectModel(Message.name) private readonly messageModel: Model<MessageDocument>,
     @InjectModel(Broadcast.name) private readonly broadcastModel: Model<BroadcastDocument>,
+    private readonly moderationService: ModerationService,
   ) {}
 
   // ─── 1. Search Users ────────────────────────────────────────────────────────
 
   async searchUsers(query: string, page: number, limit: number) {
+    ({ page, limit } = clampPaging(page, limit));
     const skip = (page - 1) * limit;
-    const regex = new RegExp(query, 'i');
+    query = (query || '').trim().slice(0, 100);
+    // Treat input literally — "+91…" or "(" must not be parsed as a regex
+    const regex = new RegExp(escapeRegex(query), 'i');
 
     // Find users matching email or phone
     const userFilter = query
@@ -58,6 +90,8 @@ export class AdminService {
     const [users, total] = await Promise.all([
       this.userModel
         .find(combinedUserFilter)
+        .select(SECRET_USER_FIELDS)
+        .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
         .lean(),
@@ -88,11 +122,13 @@ export class AdminService {
         name: profile?.name ?? null,
         email: u.email ?? null,
         phone: u.phone ?? null,
+        status: userStatus(u),
         isBanned: u.isBanned,
         isShadowBanned: u.isShadowBanned ?? false,
         isAdmin: u.isAdmin ?? false,
         isActive: u.isActive,
         strikeCount: u.strikeCount,
+        banExpiresAt: u.banExpiresAt ?? null,
         tier: sub?.tier ?? SubscriptionTier.FREE,
         createdAt: u.createdAt,
         lastActive: profile?.lastActive ?? null,
@@ -110,13 +146,13 @@ export class AdminService {
 
   // ─── 2. Get User Detail ──────────────────────────────────────────────────────
 
-  async getUserDetail(userId: string) {
+  async getUserDetail(userId: string): Promise<Record<string, any>> {
     if (!Types.ObjectId.isValid(userId)) {
       throw new BadRequestException('Invalid userId');
     }
 
     const [user, profile, subscription, reportCount] = await Promise.all([
-      this.userModel.findById(userId).lean(),
+      this.userModel.findById(userId).select(SECRET_USER_FIELDS).lean(),
       this.profileModel.findOne({ userId: new Types.ObjectId(userId) }).lean(),
       this.subModel.findOne({ userId: new Types.ObjectId(userId) }).lean(),
       this.reportModel.countDocuments({ reportedUserId: new Types.ObjectId(userId) }),
@@ -127,7 +163,7 @@ export class AdminService {
     }
 
     return {
-      user,
+      user: { ...user, status: userStatus(user) },
       profile,
       subscription,
       reportCount,
@@ -136,60 +172,53 @@ export class AdminService {
 
   // ─── 3. Ban User ─────────────────────────────────────────────────────────────
 
-  async banUser(userId: string, reason: string, adminId: string, permanent: boolean) {
+  async banUser(userId: string, reason: string, adminId: string, permanent: boolean): Promise<Record<string, any>> {
     if (!Types.ObjectId.isValid(userId)) {
       throw new BadRequestException('Invalid userId');
     }
+    if (userId === adminId) throw new BadRequestException('You cannot ban yourself');
 
+    const target = await this.userModel.findById(userId).select('isAdmin').lean();
+    if (!target) throw new NotFoundException(`User ${userId} not found`);
+    if (target.isAdmin) throw new BadRequestException('Admins cannot be banned');
+
+    // Ban state is separate from isActive (account deactivation); a temporary ban lapses at banExpiresAt
     const update: any = {
-      isBanned: true,
-      banReason: reason,
-      bannedAt: new Date(),
-      isActive: permanent ? false : true,
+      $set: { isBanned: true, banReason: reason, bannedAt: new Date() },
     };
-
-    if (!permanent) {
-      update.banExpiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-    } else {
+    if (permanent) {
       update.$unset = { banExpiresAt: 1 };
+    } else {
+      update.$set.banExpiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
     }
 
     const updated = await this.userModel
       .findByIdAndUpdate(userId, update, { new: true })
+      .select(SECRET_USER_FIELDS)
       .lean();
-
-    if (!updated) {
-      throw new NotFoundException(`User ${userId} not found`);
-    }
-
-    return updated;
+    return { ...updated, status: userStatus(updated) };
   }
 
   // ─── 4. Shadow Ban User ──────────────────────────────────────────────────────
 
-  async shadowBanUser(userId: string, adminId: string) {
+  async shadowBanUser(userId: string, adminId: string): Promise<Record<string, any>> {
     if (!Types.ObjectId.isValid(userId)) {
       throw new BadRequestException('Invalid userId');
     }
+    const target = await this.userModel.findById(userId).select('isAdmin').lean();
+    if (!target) throw new NotFoundException(`User ${userId} not found`);
+    if (target.isAdmin || userId === adminId) throw new BadRequestException('Admins cannot be shadow-banned');
 
     const updated = await this.userModel
-      .findByIdAndUpdate(
-        userId,
-        { isShadowBanned: true, isActive: true },
-        { new: true },
-      )
+      .findByIdAndUpdate(userId, { isShadowBanned: true }, { new: true })
+      .select(SECRET_USER_FIELDS)
       .lean();
-
-    if (!updated) {
-      throw new NotFoundException(`User ${userId} not found`);
-    }
-
-    return updated;
+    return { ...updated, status: userStatus(updated) };
   }
 
   // ─── 5. Unban User ───────────────────────────────────────────────────────────
 
-  async unbanUser(userId: string) {
+  async unbanUser(userId: string): Promise<Record<string, any>> {
     if (!Types.ObjectId.isValid(userId)) {
       throw new BadRequestException('Invalid userId');
     }
@@ -205,40 +234,45 @@ export class AdminService {
         },
         { new: true },
       )
+      .select(SECRET_USER_FIELDS)
       .lean();
 
     if (!updated) {
       throw new NotFoundException(`User ${userId} not found`);
     }
 
-    return updated;
+    return { ...updated, status: userStatus(updated) };
   }
 
   // ─── 6. Get Report Queue ─────────────────────────────────────────────────────
 
   async getReportQueue(status: string, page: number, limit: number) {
+    ({ page, limit } = clampPaging(page, limit));
     const skip = (page - 1) * limit;
-    const severityOrder = { critical: 0, high: 1, medium: 2, low: 3 };
 
-    const filter: any = { status: status || ReportStatus.PENDING };
+    const statusFilter: Record<string, any> = {
+      pending: ReportStatus.PENDING,
+      under_review: ReportStatus.UNDER_REVIEW,
+      open: { $in: OPEN_REPORT_STATUSES },
+      resolved: { $in: RESOLVED_REPORT_STATUSES },
+    };
+    let filter: any;
+    if (!status || status === 'all') filter = {};
+    else if (statusFilter[status]) filter = { status: statusFilter[status] };
+    else if ((Object.values(ReportStatus) as string[]).includes(status)) filter = { status };
+    else throw new BadRequestException('Invalid status filter');
 
+    // Sort by severity (critical first) then age *before* paginating
     const [reports, total] = await Promise.all([
-      this.reportModel
-        .find(filter)
-        .sort({ createdAt: 1 })
-        .skip(skip)
-        .limit(limit)
-        .lean(),
+      this.reportModel.aggregate([
+        { $match: filter },
+        SEVERITY_RANK_STAGE,
+        { $sort: { severityRank: 1, createdAt: 1 } },
+        { $skip: skip },
+        { $limit: limit },
+      ]),
       this.reportModel.countDocuments(filter),
     ]);
-
-    // Sort by severity in-memory using the order map (ascending: critical first)
-    reports.sort((a, b) => {
-      const aSev = (severityOrder as any)[a.severity] ?? 99;
-      const bSev = (severityOrder as any)[b.severity] ?? 99;
-      if (aSev !== bSev) return aSev - bSev;
-      return new Date((a as any).createdAt).getTime() - new Date((b as any).createdAt).getTime();
-    });
 
     const reporterIds = reports.map((r) => r.reporterId);
     const reportedIds = reports.map((r) => r.reportedUserId);
@@ -298,14 +332,13 @@ export class AdminService {
       throw new NotFoundException(`Report ${reportId} not found`);
     }
 
-    let newStatus: ReportStatus;
-    if (action === 'accept') {
-      newStatus = ReportStatus.RESOLVED_ACTION_TAKEN;
-    } else if (action === 'dismiss') {
-      newStatus = ReportStatus.RESOLVED_NO_VIOLATION;
-    } else {
-      newStatus = ReportStatus.UNDER_REVIEW;
-    }
+    const isEscalation = action === 'escalate';
+    const newStatus =
+      action === 'accept'
+        ? ReportStatus.RESOLVED_ACTION_TAKEN
+        : action === 'dismiss'
+        ? ReportStatus.RESOLVED_NO_VIOLATION
+        : ReportStatus.UNDER_REVIEW;
 
     const updated = await this.reportModel
       .findByIdAndUpdate(
@@ -313,21 +346,24 @@ export class AdminService {
         {
           status: newStatus,
           resolvedBy: adminId,
-          resolvedAt: new Date(),
           resolutionNote: note,
+          // Escalation keeps the report open
+          ...(isEscalation ? {} : { resolvedAt: new Date() }),
         },
         { new: true },
       )
       .lean();
 
-    // If accepting, apply a 30-day ban to the reported user
+    // Accepting a report: strike (3 strikes → permanent ban) plus a 30-day suspension
     if (action === 'accept') {
-      await this.banUser(
-        report.reportedUserId.toString(),
-        `Report action taken: ${report.category}. ${note ?? ''}`.trim(),
-        adminId,
-        false,
-      );
+      const reportedId = report.reportedUserId.toString();
+      const reason = `Report action taken: ${report.category}. ${note ?? ''}`.trim();
+      await this.moderationService.issueStrike(reportedId, reason, reportId);
+      const reported = await this.userModel.findById(reportedId).select('isBanned banExpiresAt isAdmin').lean();
+      const permanentlyBanned = reported?.isBanned && !reported.banExpiresAt;
+      if (reported && !reported.isAdmin && !permanentlyBanned) {
+        await this.banUser(reportedId, reason, adminId, false);
+      }
     }
 
     return updated;
@@ -336,6 +372,7 @@ export class AdminService {
   // ─── 8. Get Photo Moderation Queue ──────────────────────────────────────────
 
   async getPhotoModerationQueue(page: number, limit: number) {
+    ({ page, limit } = clampPaging(page, limit));
     const skip = (page - 1) * limit;
 
     const filter = { 'photos.verificationStatus': 'pending' };
@@ -402,48 +439,31 @@ export class AdminService {
   async getSubscriptionStats() {
     const now = new Date();
     const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-
-    const [byTierAgg, newThisMonth, churned] = await Promise.all([
-      this.subModel.aggregate([
-        {
-          $group: {
-            _id: '$tier',
-            count: { $sum: 1 },
-          },
-        },
-      ]),
-      this.subModel.countDocuments({
-        tier: { $ne: SubscriptionTier.FREE },
-        purchasedAt: { $gte: thirtyDaysAgo },
-      }),
-      this.subModel.countDocuments({
-        tier: { $ne: SubscriptionTier.FREE },
-        expiresAt: { $lt: now },
-      }),
-    ]);
-
-    const byTier: Record<string, number> = {
-      [SubscriptionTier.FREE]: 0,
-      [SubscriptionTier.GOLD]: 0,
-      [SubscriptionTier.PLATINUM]: 0,
+    // A paid plan only counts while it has not expired (expiry is applied lazily elsewhere)
+    const activePaid = {
+      tier: { $ne: SubscriptionTier.FREE },
+      $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
     };
 
-    for (const entry of byTierAgg) {
-      byTier[entry._id] = entry.count;
-    }
+    const [byTierAgg, newThisMonth, churned, totalUsers] = await Promise.all([
+      this.subModel.aggregate([{ $match: activePaid }, { $group: { _id: '$tier', count: { $sum: 1 } } }]),
+      this.subModel.countDocuments({ ...activePaid, purchasedAt: { $gte: thirtyDaysAgo } }),
+      // Plans that lapsed in the last 30 days (whether or not the lazy downgrade has run)
+      this.subModel.countDocuments({ expiresAt: { $gte: thirtyDaysAgo, $lte: now } }),
+      this.userModel.countDocuments({ isActive: { $ne: false } }),
+    ]);
 
-    const totalPaid = byTier[SubscriptionTier.GOLD] + byTier[SubscriptionTier.PLATINUM];
-
-    const estimatedMRR =
-      byTier[SubscriptionTier.GOLD] * 9.99 +
-      byTier[SubscriptionTier.PLATINUM] * 19.99;
+    const gold = byTierAgg.find((e) => e._id === SubscriptionTier.GOLD)?.count ?? 0;
+    const platinum = byTierAgg.find((e) => e._id === SubscriptionTier.PLATINUM)?.count ?? 0;
+    const totalPaid = gold + platinum;
+    const estimatedMRR = gold * 9.99 + platinum * 19.99;
 
     return {
       totalPaid,
       byTier: {
-        free: byTier[SubscriptionTier.FREE],
-        gold: byTier[SubscriptionTier.GOLD],
-        platinum: byTier[SubscriptionTier.PLATINUM],
+        free: Math.max(0, totalUsers - totalPaid),
+        gold,
+        platinum,
       },
       newThisMonth,
       churned,
@@ -482,7 +502,12 @@ export class AdminService {
     adminId: string,
   ) {
     const broadcast = await this.broadcastModel.create({
-      ...data,
+      title: data.title,
+      body: data.body,
+      ctaLabel: data.ctaLabel,
+      ctaUrl: data.ctaUrl,
+      type: data.type,
+      expiresAt: data.expiresAt,
       status: BroadcastStatus.PUBLISHED,
       publishedAt: new Date(),
       createdBy: new Types.ObjectId(adminId),
@@ -552,8 +577,11 @@ export class AdminService {
 
     // Subscription conversion rate
     const [totalUsers, paidUsers] = await Promise.all([
-      this.userModel.countDocuments({ isActive: true }),
-      this.subModel.countDocuments({ tier: { $ne: SubscriptionTier.FREE } }),
+      this.userModel.countDocuments({ isActive: { $ne: false } }),
+      this.subModel.countDocuments({
+        tier: { $ne: SubscriptionTier.FREE },
+        $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
+      }),
     ]);
     const conversionRate =
       totalUsers > 0 ? Math.round((paidUsers / totalUsers) * 100) : 0;
@@ -566,69 +594,22 @@ export class AdminService {
       dau > 0 ? parseFloat(((reportsToday / dau) * 100).toFixed(2)) : 0;
 
     // ─── Retention cohorts ───────────────────────────────────────────────────
-
-    // D1: cohort created ~2 days ago, active within last 1 day
-    const d1CohortStart = new Date(now.getTime() - 2 * 86400000);
-    const d1CohortEnd = new Date(now.getTime() - 1 * 86400000);
-    const d1ActiveThreshold = new Date(now.getTime() - 1 * 86400000);
-
-    // D7: cohort created ~8 days ago, active within last 7 days
-    const d7CohortStart = new Date(now.getTime() - 8 * 86400000);
-    const d7CohortEnd = new Date(now.getTime() - 7 * 86400000);
-    const d7ActiveThreshold = new Date(now.getTime() - 7 * 86400000);
-
-    // D30: cohort created ~31 days ago, active within last 30 days
-    const d30CohortStart = new Date(now.getTime() - 31 * 86400000);
-    const d30CohortEnd = new Date(now.getTime() - 30 * 86400000);
-    const d30ActiveThreshold = new Date(now.getTime() - 30 * 86400000);
-
-    const [d1CohortProfiles, d7CohortProfiles, d30CohortProfiles] =
-      await Promise.all([
-        this.profileModel
-          .find({ createdAt: { $gte: d1CohortStart, $lt: d1CohortEnd } })
-          .select('userId')
-          .lean(),
-        this.profileModel
-          .find({ createdAt: { $gte: d7CohortStart, $lt: d7CohortEnd } })
-          .select('userId')
-          .lean(),
-        this.profileModel
-          .find({ createdAt: { $gte: d30CohortStart, $lt: d30CohortEnd } })
-          .select('userId')
-          .lean(),
+    // Dn retention = share of users who signed up n..n+1 days ago and came back
+    // at least n days after signing up (lastActive ≥ createdAt + n days).
+    const retentionFor = async (n: number) => {
+      const cohortStart = new Date(now.getTime() - (n + 1) * 86400000);
+      const cohortEnd = new Date(now.getTime() - n * 86400000);
+      const cohort = { createdAt: { $gte: cohortStart, $lt: cohortEnd } };
+      const [size, retained] = await Promise.all([
+        this.profileModel.countDocuments(cohort),
+        this.profileModel.countDocuments({
+          ...cohort,
+          $expr: { $gte: ['$lastActive', { $add: ['$createdAt', n * 86400000] }] },
+        }),
       ]);
-
-    const d1Ids = d1CohortProfiles.map((p) => p.userId);
-    const d7Ids = d7CohortProfiles.map((p) => p.userId);
-    const d30Ids = d30CohortProfiles.map((p) => p.userId);
-
-    const [d1Retained, d7Retained, d30Retained] = await Promise.all([
-      d1Ids.length > 0
-        ? this.profileModel.countDocuments({
-            userId: { $in: d1Ids },
-            lastActive: { $gte: d1ActiveThreshold },
-          })
-        : Promise.resolve(0),
-      d7Ids.length > 0
-        ? this.profileModel.countDocuments({
-            userId: { $in: d7Ids },
-            lastActive: { $gte: d7ActiveThreshold },
-          })
-        : Promise.resolve(0),
-      d30Ids.length > 0
-        ? this.profileModel.countDocuments({
-            userId: { $in: d30Ids },
-            lastActive: { $gte: d30ActiveThreshold },
-          })
-        : Promise.resolve(0),
-    ]);
-
-    const d1 =
-      d1Ids.length > 0 ? Math.round((d1Retained / d1Ids.length) * 100) : 0;
-    const d7 =
-      d7Ids.length > 0 ? Math.round((d7Retained / d7Ids.length) * 100) : 0;
-    const d30 =
-      d30Ids.length > 0 ? Math.round((d30Retained / d30Ids.length) * 100) : 0;
+      return size > 0 ? Math.round((retained / size) * 100) : 0;
+    };
+    const [d1, d7, d30] = await Promise.all([retentionFor(1), retentionFor(7), retentionFor(30)]);
 
     return {
       dau,
@@ -647,6 +628,7 @@ export class AdminService {
   // ─── 14. List Broadcasts ─────────────────────────────────────────────────────
 
   async listBroadcasts(page: number, limit: number) {
+    ({ page, limit } = clampPaging(page, limit));
     const skip = (page - 1) * limit;
 
     const [broadcasts, total] = await Promise.all([

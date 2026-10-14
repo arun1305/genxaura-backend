@@ -1,11 +1,11 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
-import { Document, Types } from 'mongoose';
+import { Document, Schema as MongooseSchema, Types } from 'mongoose';
 
 export type EmergencyShareDocument = EmergencyShare & Document;
 
 @Schema({ timestamps: true, collection: 'emergency_shares' })
 export class EmergencyShare {
-  @Prop({ type: Types.ObjectId, ref: 'User', required: true })
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: true })
   userId: Types.ObjectId;
 
   @Prop({ required: true, unique: true, index: true })
@@ -36,7 +36,6 @@ export class EmergencyShare {
 }
 
 export const EmergencyShareSchema = SchemaFactory.createForClass(EmergencyShare);
-EmergencyShareSchema.index({ token: 1 });
 EmergencyShareSchema.index({ userId: 1, isActive: 1 });
 // TTL index: auto-delete expired shares after 48h
 EmergencyShareSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 172800 });

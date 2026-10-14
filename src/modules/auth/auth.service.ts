@@ -9,6 +9,7 @@ import { Model } from 'mongoose';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
+import { createHash, randomUUID, timingSafeEqual } from 'crypto';
 import * as admin from 'firebase-admin';
 import { User, UserDocument, AuthProvider } from '../user/schemas/user.schema';
 import { Profile, ProfileDocument } from '../profile/schemas/profile.schema';
@@ -21,7 +22,8 @@ import {
   RegisterEmailDto,
 } from './dto/auth.dto';
 import { FIREBASE_ADMIN } from '../../common/config/firebase.module';
-import { AuthTokens, JwtPayload } from '@genxaura/types';
+import { AuthResult, AuthTokens, JwtPayload } from '../../common/types/auth.types';
+import { assertAccountUsable } from '../../common/utils/account-status';
 
 @Injectable()
 export class AuthService {
@@ -34,10 +36,10 @@ export class AuthService {
   ) {}
 
   // ── Phone / Firebase OTP ──────────────────────────────────────────────
-  async loginWithPhone(dto: PhoneLoginDto): Promise<{ tokens: AuthTokens; isNew: boolean }> {
+  async loginWithPhone(dto: PhoneLoginDto): Promise<AuthResult> {
     const decoded = await this.verifyFirebaseToken(dto.idToken);
 
-    if (decoded.phone_number !== dto.phone) {
+    if (!decoded.phone_number || decoded.phone_number !== dto.phone) {
       throw new UnauthorizedException('Phone number mismatch');
     }
 
@@ -58,49 +60,78 @@ export class AuthService {
       await user.save();
     }
 
-    const tokens = await this.generateTokens(user._id.toString(), user.phone);
-    await this.storeRefreshToken(user._id.toString(), tokens.refreshToken);
-
-    return { tokens, isNew };
+    return this.issueSession(user, isNew);
   }
 
-  // ── Google OAuth ──────────────────────────────────────────────────────
-  async loginWithGoogle(dto: GoogleLoginDto): Promise<{ tokens: AuthTokens; isNew: boolean }> {
+  // ── Google (via Firebase) ─────────────────────────────────────────────
+  async loginWithGoogle(dto: GoogleLoginDto): Promise<AuthResult> {
     const decoded = await this.verifyFirebaseToken(dto.idToken);
 
-    let user = await this.userModel.findOne({ email: decoded.email });
-    let isNew = false;
+    // Only accept tokens minted by Google sign-in with a verified email; otherwise any
+    // Firebase account (e.g. unverified email/password) could claim someone else's email.
+    if (decoded.firebase?.sign_in_provider !== 'google.com') {
+      throw new UnauthorizedException('Token was not issued by Google sign-in');
+    }
+    if (!decoded.email || decoded.email_verified !== true) {
+      throw new UnauthorizedException('Google account email is not verified');
+    }
+    const email = decoded.email.toLowerCase();
 
+    let user = await this.userModel.findOne({ firebaseUid: decoded.uid });
+    if (!user) {
+      user = await this.userModel.findOne({ email });
+      if (user && user.firebaseUid && user.firebaseUid !== decoded.uid) {
+        throw new UnauthorizedException('Email is linked to a different sign-in account');
+      }
+      if (user && !user.firebaseUid) {
+        user.firebaseUid = decoded.uid;
+        await user.save();
+      }
+    }
+
+    let isNew = false;
     if (!user) {
       user = await this.userModel.create({
-        email: decoded.email,
+        email,
         firebaseUid: decoded.uid,
         authProvider: AuthProvider.GOOGLE,
-        isVerified: decoded.email_verified ?? true,
+        isVerified: true,
       });
       await this.profileModel.create({ userId: user._id });
       isNew = true;
     }
 
-    const tokens = await this.generateTokens(user._id.toString(), user.email);
-    await this.storeRefreshToken(user._id.toString(), tokens.refreshToken);
-
-    return { tokens, isNew };
+    return this.issueSession(user, isNew);
   }
 
-  // ── Apple OAuth ───────────────────────────────────────────────────────
-  async loginWithApple(dto: AppleLoginDto): Promise<{ tokens: AuthTokens; isNew: boolean }> {
+  // ── Apple (via Firebase) ──────────────────────────────────────────────
+  async loginWithApple(dto: AppleLoginDto): Promise<AuthResult> {
     const decoded = await this.verifyFirebaseToken(dto.idToken);
 
-    const email = decoded.email || dto.email;
-    let user = await this.userModel.findOne({
-      $or: [{ firebaseUid: decoded.uid }, ...(email ? [{ email }] : [])],
-    });
-    let isNew = false;
+    if (decoded.firebase?.sign_in_provider !== 'apple.com') {
+      throw new UnauthorizedException('Token was not issued by Apple sign-in');
+    }
 
+    // Identity comes only from the verified token — never from the request body.
+    const verifiedEmail =
+      decoded.email && decoded.email_verified === true ? decoded.email.toLowerCase() : undefined;
+
+    let user = await this.userModel.findOne({ firebaseUid: decoded.uid });
+    if (!user && verifiedEmail) {
+      user = await this.userModel.findOne({ email: verifiedEmail });
+      if (user && user.firebaseUid && user.firebaseUid !== decoded.uid) {
+        throw new UnauthorizedException('Email is linked to a different sign-in account');
+      }
+      if (user && !user.firebaseUid) {
+        user.firebaseUid = decoded.uid;
+        await user.save();
+      }
+    }
+
+    let isNew = false;
     if (!user) {
       user = await this.userModel.create({
-        email,
+        email: verifiedEmail,
         firebaseUid: decoded.uid,
         authProvider: AuthProvider.APPLE,
         isVerified: true,
@@ -109,46 +140,40 @@ export class AuthService {
       isNew = true;
     }
 
-    const tokens = await this.generateTokens(user._id.toString(), email);
-    await this.storeRefreshToken(user._id.toString(), tokens.refreshToken);
-
-    return { tokens, isNew };
+    return this.issueSession(user, isNew);
   }
 
   // ── Email / Password ──────────────────────────────────────────────────
-  async register(dto: RegisterEmailDto): Promise<{ tokens: AuthTokens; isNew: boolean }> {
-    const existing = await this.userModel.findOne({ email: dto.email });
+  async register(dto: RegisterEmailDto): Promise<AuthResult> {
+    const email = dto.email.toLowerCase();
+    const existing = await this.userModel.findOne({ email });
     if (existing) throw new ConflictException('Email already registered');
 
     const hashed = await bcrypt.hash(dto.password, 12);
     const user = await this.userModel.create({
-      email: dto.email,
+      email,
       password: hashed,
       authProvider: AuthProvider.EMAIL,
     });
     await this.profileModel.create({ userId: user._id });
 
-    const tokens = await this.generateTokens(user._id.toString(), user.email);
-    await this.storeRefreshToken(user._id.toString(), tokens.refreshToken);
-
-    return { tokens, isNew: true };
+    return this.issueSession(user, true);
   }
 
-  async loginWithEmail(dto: EmailLoginDto): Promise<{ tokens: AuthTokens; isNew: boolean }> {
-    const user = await this.userModel.findOne({ email: dto.email }).select('+password');
+  async loginWithEmail(dto: EmailLoginDto): Promise<AuthResult> {
+    const user = await this.userModel
+      .findOne({ email: dto.email.toLowerCase() })
+      .select('+password');
     if (!user || !user.password) throw new UnauthorizedException('Invalid credentials');
 
     const valid = await bcrypt.compare(dto.password, user.password);
     if (!valid) throw new UnauthorizedException('Invalid credentials');
 
-    const tokens = await this.generateTokens(user._id.toString(), user.email);
-    await this.storeRefreshToken(user._id.toString(), tokens.refreshToken);
-
-    return { tokens, isNew: false };
+    return this.issueSession(user, false);
   }
 
-  // ── Refresh Token ─────────────────────────────────────────────────────
-  async refreshTokens(dto: RefreshTokenDto): Promise<AuthTokens> {
+  // ── Refresh Token (single-use rotation) ───────────────────────────────
+  async refreshTokens(dto: RefreshTokenDto): Promise<AuthResult> {
     let payload: JwtPayload;
     try {
       payload = this.jwtService.verify(dto.refreshToken, {
@@ -160,19 +185,16 @@ export class AuthService {
 
     const user = await this.userModel.findById(payload.sub).select('+refreshToken');
     if (!user?.refreshToken) throw new UnauthorizedException('Refresh token revoked');
+    if (!(await this.refreshTokenMatches(dto.refreshToken, user.refreshToken))) {
+      throw new UnauthorizedException('Refresh token mismatch');
+    }
 
-    const match = await bcrypt.compare(dto.refreshToken, user.refreshToken);
-    if (!match) throw new UnauthorizedException('Refresh token mismatch');
-
-    const tokens = await this.generateTokens(user._id.toString(), user.email || user.phone);
-    await this.storeRefreshToken(user._id.toString(), tokens.refreshToken);
-
-    return tokens;
+    return this.issueSession(user, false);
   }
 
   // ── Logout ────────────────────────────────────────────────────────────
   async logout(userId: string): Promise<void> {
-    await this.userModel.findByIdAndUpdate(userId, { $unset: { refreshToken: 1 } });
+    await this.userModel.findByIdAndUpdate(userId, { $unset: { refreshToken: 1, fcmToken: 1 } });
   }
 
   // ── Update FCM Token ──────────────────────────────────────────────────
@@ -184,32 +206,73 @@ export class AuthService {
   private async verifyFirebaseToken(idToken: string): Promise<admin.auth.DecodedIdToken> {
     try {
       return await this.firebaseAdmin.auth().verifyIdToken(idToken);
-    } catch (err) {
-      throw new UnauthorizedException(`Firebase token invalid: ${err.message}`);
+    } catch {
+      throw new UnauthorizedException('Firebase token invalid');
     }
   }
 
+  /** Checks the account can sign in, rotates tokens and returns the session payload. */
+  private async issueSession(user: UserDocument, isNew: boolean): Promise<AuthResult> {
+    assertAccountUsable(user);
+
+    const userId = user._id.toString();
+    const tokens = await this.generateTokens(userId, user.email || user.phone);
+    await this.userModel.findByIdAndUpdate(userId, {
+      refreshToken: this.hashRefreshToken(tokens.refreshToken),
+    });
+
+    const profile = await this.profileModel.findOne({ userId: user._id }).select('isOnboarded').lean();
+
+    return {
+      tokens,
+      isNew,
+      user: {
+        id: userId,
+        email: user.email ?? null,
+        phone: user.phone ?? null,
+        isAdmin: user.isAdmin ?? false,
+        isOnboarded: profile?.isOnboarded ?? false,
+      },
+    };
+  }
+
   private async generateTokens(userId: string, identifier?: string): Promise<AuthTokens> {
-    const payload: JwtPayload = { sub: userId };
-    if (identifier?.includes('@')) payload.email = identifier;
-    else if (identifier) payload.phone = identifier;
+    const base: JwtPayload = { sub: userId };
+    if (identifier?.includes('@')) base.email = identifier;
+    else if (identifier) base.phone = identifier;
 
     const [accessToken, refreshToken] = await Promise.all([
-      this.jwtService.signAsync(payload, {
-        secret: this.configService.get<string>('JWT_SECRET'),
-        expiresIn: this.configService.get<string>('JWT_EXPIRES_IN', '7d'),
-      }),
-      this.jwtService.signAsync(payload, {
-        secret: this.configService.get<string>('JWT_REFRESH_SECRET'),
-        expiresIn: this.configService.get<string>('JWT_REFRESH_EXPIRES_IN', '30d'),
-      }),
+      this.jwtService.signAsync(
+        { ...base, jti: randomUUID() },
+        {
+          secret: this.configService.get<string>('JWT_SECRET'),
+          expiresIn: this.configService.get<string>('JWT_EXPIRES_IN', '7d'),
+        },
+      ),
+      this.jwtService.signAsync(
+        { ...base, jti: randomUUID() },
+        {
+          secret: this.configService.get<string>('JWT_REFRESH_SECRET'),
+          expiresIn: this.configService.get<string>('JWT_REFRESH_EXPIRES_IN', '30d'),
+        },
+      ),
     ]);
 
     return { accessToken, refreshToken };
   }
 
-  private async storeRefreshToken(userId: string, refreshToken: string): Promise<void> {
-    const hashed = await bcrypt.hash(refreshToken, 10);
-    await this.userModel.findByIdAndUpdate(userId, { refreshToken: hashed });
+  // SHA-256 over the whole token. (bcrypt only reads the first 72 bytes, which for a JWT is
+  // just the header + part of `sub` — every refresh token of a user would compare equal.)
+  private hashRefreshToken(token: string): string {
+    return createHash('sha256').update(token).digest('hex');
+  }
+
+  private async refreshTokenMatches(token: string, storedHash: string): Promise<boolean> {
+    // Sessions issued before the SHA-256 switch hold a bcrypt hash: accept it once — the
+    // rotation that follows replaces it — so existing users aren't all logged out.
+    if (storedHash.startsWith('$2')) return bcrypt.compare(token, storedHash);
+    const a = Buffer.from(this.hashRefreshToken(token), 'hex');
+    const b = Buffer.from(storedHash, 'hex');
+    return a.length === b.length && timingSafeEqual(a, b);
   }
 }

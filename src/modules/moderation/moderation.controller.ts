@@ -4,11 +4,12 @@ import {
 import { ModerationService } from './moderation.service';
 import { ReportCategory, ReportStatus } from './schemas/report.schema';
 import { JwtAuthGuard } from '../../guards/jwt-auth.guard';
+import { AdminGuard } from '../admin/admin.guard';
 import { CurrentUser } from '../../decorators/public.decorator';
-import { IsEnum, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsDateString, IsEnum, IsMongoId, IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
 
 class SubmitReportDto {
-  @IsString()
+  @IsMongoId()
   reportedUserId: string;
 
   @IsEnum(ReportCategory)
@@ -26,6 +27,27 @@ class SubmitReportDto {
   @IsString()
   @IsOptional()
   matchId?: string;
+}
+
+class ResolveReportDto {
+  @IsEnum(ReportStatus)
+  status: ReportStatus;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(500)
+  note?: string;
+}
+
+class ModerationReasonDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(500)
+  reason: string;
+
+  @IsDateString()
+  @IsOptional()
+  expiresAt?: string;
 }
 
 class MarkBotheredDto {
@@ -69,39 +91,41 @@ export class ModerationController {
     return { success: true, data };
   }
 
-  // Admin endpoints (in production, add Admin guard)
+  // ── Admin endpoints ──────────────────────────────────────────────────
+  @UseGuards(AdminGuard)
   @Get('admin/queue')
   async getQueue(@Query('limit') limit = 50, @Query('offset') offset = 0) {
     const reports = await this.moderationService.getPendingReports(+limit, +offset);
     return { success: true, data: reports };
   }
 
+  @UseGuards(AdminGuard)
   @Patch('admin/report/:reportId')
   async resolveReport(
     @Param('reportId') reportId: string,
-    @Body('status') status: ReportStatus,
-    @Body('note') note: string,
+    @Body() dto: ResolveReportDto,
   ) {
-    await this.moderationService.resolveReport(reportId, status, note);
+    await this.moderationService.resolveReport(reportId, dto.status, dto.note);
     return { success: true };
   }
 
+  @UseGuards(AdminGuard)
   @Post('admin/strike/:userId')
   async issueStrike(
     @Param('userId') userId: string,
-    @Body('reason') reason: string,
+    @Body() dto: ModerationReasonDto,
   ) {
-    await this.moderationService.issueStrike(userId, reason);
+    await this.moderationService.issueStrike(userId, dto.reason);
     return { success: true };
   }
 
+  @UseGuards(AdminGuard)
   @Post('admin/ban/:userId')
   async banUser(
     @Param('userId') userId: string,
-    @Body('reason') reason: string,
-    @Body('expiresAt') expiresAt?: string,
+    @Body() dto: ModerationReasonDto,
   ) {
-    await this.moderationService.banUser(userId, reason, expiresAt ? new Date(expiresAt) : undefined);
+    await this.moderationService.banUser(userId, dto.reason, dto.expiresAt ? new Date(dto.expiresAt) : undefined);
     return { success: true };
   }
 }

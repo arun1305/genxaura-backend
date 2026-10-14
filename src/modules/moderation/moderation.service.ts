@@ -1,10 +1,26 @@
-import { Injectable, BadRequestException, Logger } from '@nestjs/common';
+import { Injectable, BadRequestException, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
-import { Report, ReportDocument, ReportCategory, ReportSeverity, ReportStatus } from './schemas/report.schema';
+import {
+  Report,
+  ReportDocument,
+  ReportCategory,
+  ReportSeverity,
+  ReportStatus,
+  OPEN_REPORT_STATUSES,
+  SEVERITY_RANK_STAGE,
+} from './schemas/report.schema';
 import { ModerationAction, ModerationActionDocument, ModerationActionType } from './schemas/moderation-action.schema';
 import { TextFlag, TextFlagDocument, FlagSeverity, FlagCategory } from './schemas/text-flag.schema';
 import { User, UserDocument } from '../user/schemas/user.schema';
+import { Profile, ProfileDocument } from '../profile/schemas/profile.schema';
+import { Match, MatchDocument } from '../match/schemas/match.schema';
+import { Message, MessageDocument } from '../chat/schemas/message.schema';
+import { Swipe, SwipeDocument } from '../swipe/schemas/swipe.schema';
+import { Subscription, SubscriptionDocument } from '../subscription/schemas/subscription.schema';
+import { Purchase, PurchaseDocument } from '../subscription/schemas/purchase.schema';
+import { Verification, VerificationDocument } from '../verification/schemas/verification.schema';
+import { EmergencyShare, EmergencyShareDocument } from '../verification/schemas/emergency-share.schema';
 
 // ── Keyword lists ─────────────────────────────────────────────────────────────
 // Keep as flat arrays; severity determined by which list matches.
@@ -30,6 +46,11 @@ const LOW_SEVERITY_PATTERNS: RegExp[] = [
   /\b(shut\s*up)\b/i,
 ];
 
+// Distinct reporters with open critical reports needed before a user is auto-hidden pending review
+const CRITICAL_REPORTERS_FOR_AUTO_HIDE = 3;
+
+const SEVERITY_ORDER = [ReportSeverity.LOW, ReportSeverity.MEDIUM, ReportSeverity.HIGH, ReportSeverity.CRITICAL];
+
 @Injectable()
 export class ModerationService {
   private readonly logger = new Logger(ModerationService.name);
@@ -39,6 +60,14 @@ export class ModerationService {
     @InjectModel(ModerationAction.name) private actionModel: Model<ModerationActionDocument>,
     @InjectModel(TextFlag.name) private textFlagModel: Model<TextFlagDocument>,
     @InjectModel(User.name) private userModel: Model<UserDocument>,
+    @InjectModel(Profile.name) private profileModel: Model<ProfileDocument>,
+    @InjectModel(Match.name) private matchModel: Model<MatchDocument>,
+    @InjectModel(Message.name) private messageModel: Model<MessageDocument>,
+    @InjectModel(Swipe.name) private swipeModel: Model<SwipeDocument>,
+    @InjectModel(Subscription.name) private subModel: Model<SubscriptionDocument>,
+    @InjectModel(Purchase.name) private purchaseModel: Model<PurchaseDocument>,
+    @InjectModel(Verification.name) private verificationModel: Model<VerificationDocument>,
+    @InjectModel(EmergencyShare.name) private emergencyShareModel: Model<EmergencyShareDocument>,
   ) {}
 
   // ── Text Moderation ───────────────────────────────────────────────────────
@@ -89,9 +118,9 @@ export class ModerationService {
       categories,
     });
 
-    // Auto-escalate HIGH severity: create a pending report and issue strike
+    // HIGH severity goes straight into the moderation queue
     if (severity === FlagSeverity.HIGH) {
-      await this.autoEscalate(senderId, recipientId, content, messageId, matchId);
+      await this.autoEscalate(senderId, recipientId, content, messageId, matchId, categories);
     }
 
     return { flagged: true, severity };
@@ -106,19 +135,23 @@ export class ModerationService {
 
   private async autoEscalate(
     senderId: string,
-    reportedBy: string,
+    recipientId: string,
     content: string,
     messageId: string,
     matchId: string,
+    categories: FlagCategory[],
   ) {
-    // Create high-severity report
+    const category = categories.includes(FlagCategory.SEXUAL_HARASSMENT)
+      ? ReportCategory.SEXUAL_HARASSMENT
+      : ReportCategory.VIOLENCE_THREATS;
     await this.reportModel.create({
-      reporterId: new Types.ObjectId(reportedBy),
+      reporterId: new Types.ObjectId(recipientId),
       reportedUserId: new Types.ObjectId(senderId),
-      category: ReportCategory.VIOLENCE_THREATS,
+      category,
       details: `Auto-flagged message: "${content.slice(0, 100)}"`,
       severity: ReportSeverity.HIGH,
       status: ReportStatus.PENDING,
+      resolvedBy: 'system',
       messageId,
       matchId,
     });
@@ -126,6 +159,12 @@ export class ModerationService {
 
   // ── Report System ─────────────────────────────────────────────────────────
 
+  /**
+   * One open report per reporter→target: re-reporting updates the existing report
+   * (keeping the higher severity) instead of piling up. User reports never strike or
+   * ban on their own — that is a moderator decision. If several *different* users file
+   * critical reports, the target is hidden from discovery pending review.
+   */
   async submitReport(
     reporterId: string,
     reportedUserId: string,
@@ -135,26 +174,71 @@ export class ModerationService {
     matchId?: string,
   ): Promise<ReportDocument> {
     if (reporterId === reportedUserId) throw new BadRequestException('Cannot report yourself');
+    const target = new Types.ObjectId(reportedUserId);
+    if (!(await this.userModel.exists({ _id: target }))) throw new NotFoundException('User not found');
 
+    const reporter = new Types.ObjectId(reporterId);
     const severity = this.categoryToSeverity(category);
 
-    const report = await this.reportModel.create({
-      reporterId: new Types.ObjectId(reporterId),
-      reportedUserId: new Types.ObjectId(reportedUserId),
-      category,
-      details,
-      severity,
-      status: ReportStatus.PENDING,
-      messageId,
-      matchId,
+    const existing = await this.reportModel.findOne({
+      reporterId: reporter,
+      reportedUserId: target,
+      status: { $in: OPEN_REPORT_STATUSES },
     });
 
-    // If critical/high severity, auto-issue a strike
+    let report: ReportDocument;
+    if (existing) {
+      const escalate = SEVERITY_ORDER.indexOf(severity) > SEVERITY_ORDER.indexOf(existing.severity);
+      if (escalate) {
+        existing.category = category;
+        existing.severity = severity;
+      }
+      if (details) existing.details = details;
+      if (messageId) existing.messageId = messageId;
+      if (matchId) existing.matchId = matchId;
+      report = await existing.save();
+    } else {
+      report = await this.reportModel.create({
+        reporterId: reporter,
+        reportedUserId: target,
+        category,
+        details,
+        severity,
+        status: ReportStatus.PENDING,
+        messageId,
+        matchId,
+      });
+    }
+
     if (severity === ReportSeverity.CRITICAL) {
-      await this.issueStrike(reportedUserId, 'Critical report submitted', report._id.toString());
+      await this.hideIfMultipleCriticalReports(reportedUserId);
     }
 
     return report;
+  }
+
+  private async hideIfMultipleCriticalReports(userId: string): Promise<void> {
+    const reporters = await this.reportModel
+      .find({
+        reportedUserId: new Types.ObjectId(userId),
+        severity: ReportSeverity.CRITICAL,
+        status: { $in: OPEN_REPORT_STATUSES },
+      })
+      .distinct('reporterId');
+    if (reporters.length < CRITICAL_REPORTERS_FOR_AUTO_HIDE) return;
+
+    const res = await this.userModel.updateOne(
+      { _id: new Types.ObjectId(userId), isShadowBanned: { $ne: true } },
+      { $set: { isShadowBanned: true } },
+    );
+    if (res.modifiedCount > 0) {
+      await this.actionModel.create({
+        userId: new Types.ObjectId(userId),
+        type: ModerationActionType.SHADOW_BAN,
+        reason: `Hidden pending review: ${reporters.length} users filed critical reports`,
+      });
+      this.logger.warn(`User ${userId} hidden pending review (${reporters.length} critical reporters)`);
+    }
   }
 
   private categoryToSeverity(category: ReportCategory): ReportSeverity {
@@ -174,27 +258,26 @@ export class ModerationService {
     }
   }
 
-  // ── Strike System ─────────────────────────────────────────────────────────
+  // ── Strike System (moderator actions) ─────────────────────────────────────
 
   async issueStrike(userId: string, reason: string, reportId?: string): Promise<void> {
-    const user = await this.userModel.findById(userId);
-    if (!user) return;
-
-    const currentStrikes = (user as any).strikeCount || 0;
-    const newStrikeCount = currentStrikes + 1;
-
-    await this.userModel.findByIdAndUpdate(userId, { $inc: { strikeCount: 1 } });
+    const user = await this.userModel.findByIdAndUpdate(
+      userId,
+      { $inc: { strikeCount: 1 } },
+      { new: true },
+    );
+    if (!user) throw new NotFoundException('User not found');
 
     await this.actionModel.create({
       userId: new Types.ObjectId(userId),
       reportId: reportId ? new Types.ObjectId(reportId) : undefined,
       type: ModerationActionType.STRIKE,
       reason,
-      strikeNumber: newStrikeCount,
+      strikeNumber: user.strikeCount,
     });
 
     // 3 strikes → permanent ban
-    if (newStrikeCount >= 3) {
+    if (user.strikeCount >= 3) {
       await this.banUser(userId, 'Reached 3 strikes — automatic permanent ban');
     }
   }
@@ -202,15 +285,15 @@ export class ModerationService {
   async banUser(userId: string, reason: string, expiresAt?: Date): Promise<void> {
     const type = expiresAt ? ModerationActionType.TEMPORARY_BAN : ModerationActionType.PERMANENT_BAN;
 
-    await this.userModel.findByIdAndUpdate(userId, {
+    const updated = await this.userModel.findByIdAndUpdate(userId, {
       $set: {
         isBanned: true,
         banReason: reason,
         bannedAt: new Date(),
         banExpiresAt: expiresAt || null,
-        isActive: false,
       },
     });
+    if (!updated) throw new NotFoundException('User not found');
 
     await this.actionModel.create({
       userId: new Types.ObjectId(userId),
@@ -225,12 +308,14 @@ export class ModerationService {
   // ── Admin / Moderation Queue ──────────────────────────────────────────────
 
   async getPendingReports(limit = 50, offset = 0) {
-    return this.reportModel
-      .find({ status: { $in: [ReportStatus.PENDING, ReportStatus.UNDER_REVIEW] } })
-      .sort({ severity: -1, createdAt: 1 }) // critical/high first, oldest first
-      .skip(offset)
-      .limit(limit)
-      .lean();
+    return this.reportModel.aggregate([
+      { $match: { status: { $in: OPEN_REPORT_STATUSES } } },
+      SEVERITY_RANK_STAGE,
+      { $sort: { severityRank: 1, createdAt: 1 } }, // critical first, oldest first
+      { $skip: Math.max(0, offset) },
+      { $limit: Math.min(200, Math.max(1, limit)) },
+      { $project: { severityRank: 0 } },
+    ]);
   }
 
   async resolveReport(
@@ -239,18 +324,29 @@ export class ModerationService {
     resolutionNote: string,
     resolvedBy = 'admin',
   ): Promise<void> {
-    await this.reportModel.findByIdAndUpdate(reportId, {
+    const isResolution = !OPEN_REPORT_STATUSES.includes(status);
+    const updated = await this.reportModel.findByIdAndUpdate(reportId, {
       status,
       resolutionNote,
       resolvedBy,
-      resolvedAt: new Date(),
+      ...(isResolution ? { resolvedAt: new Date() } : {}),
     });
+    if (!updated) throw new NotFoundException('Report not found');
   }
 
+  /** What a user may see about moderation of their own account — never who reported them. */
   async getUserModerationHistory(userId: string) {
     const [reports, actions] = await Promise.all([
-      this.reportModel.find({ reportedUserId: new Types.ObjectId(userId) }).sort({ createdAt: -1 }).lean(),
-      this.actionModel.find({ userId: new Types.ObjectId(userId) }).sort({ createdAt: -1 }).lean(),
+      this.reportModel
+        .find({ reportedUserId: new Types.ObjectId(userId) })
+        .select('category status createdAt')
+        .sort({ createdAt: -1 })
+        .lean(),
+      this.actionModel
+        .find({ userId: new Types.ObjectId(userId) })
+        .select('type reason strikeNumber expiresAt createdAt')
+        .sort({ createdAt: -1 })
+        .lean(),
     ]);
     return { reports, actions };
   }
@@ -258,18 +354,37 @@ export class ModerationService {
   // ── GDPR Data Export ──────────────────────────────────────────────────────
 
   async exportUserData(userId: string): Promise<Record<string, any>> {
-    const [user, reports, flags] = await Promise.all([
-      this.userModel.findById(userId).select('-password -refreshToken').lean(),
-      this.reportModel.find({ reporterId: new Types.ObjectId(userId) }).lean(),
-      this.textFlagModel.find({ senderId: new Types.ObjectId(userId) }).lean(),
-    ]);
+    const uid = new Types.ObjectId(userId);
+    const matches = await this.matchModel.find({ users: uid }).lean();
+
+    const [account, profile, messagesSent, swipes, subscription, purchases, verifications, reportsSubmitted, flaggedMessages, emergencyShares] =
+      await Promise.all([
+        this.userModel.findById(uid).select('-password -refreshToken').lean(),
+        this.profileModel.findOne({ userId: uid }).lean(),
+        this.messageModel.find({ senderId: uid }).sort({ createdAt: 1 }).lean(),
+        this.swipeModel.find({ fromUser: uid }).lean(),
+        this.subModel.findOne({ userId: uid }).lean(),
+        this.purchaseModel.find({ userId: uid }).lean(),
+        this.verificationModel.find({ userId: uid }).select('-idDocumentUrl -selfieUrl').lean(),
+        this.reportModel.find({ reporterId: uid }).lean(),
+        this.textFlagModel.find({ senderId: uid }).lean(),
+        this.emergencyShareModel.find({ userId: uid }).select('-token').lean(),
+      ]);
 
     return {
       exportedAt: new Date().toISOString(),
       userId,
-      account: user,
-      reportsSubmitted: reports,
-      flaggedMessages: flags,
+      account,
+      profile,
+      matches: matches.map((m) => ({ _id: m._id, createdAt: (m as any).createdAt, isActive: m.isActive })),
+      messagesSent,
+      swipes,
+      subscription,
+      purchases,
+      verifications,
+      reportsSubmitted,
+      flaggedMessages,
+      emergencyShares,
     };
   }
 }

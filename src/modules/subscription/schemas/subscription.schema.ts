@@ -1,5 +1,5 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
-import { Document, Types } from 'mongoose';
+import { Document, Schema as MongooseSchema, Types } from 'mongoose';
 
 export type SubscriptionDocument = Subscription & Document;
 
@@ -11,7 +11,7 @@ export enum SubscriptionTier {
 
 @Schema({ timestamps: true, collection: 'subscriptions' })
 export class Subscription {
-  @Prop({ type: Types.ObjectId, ref: 'User', required: true, unique: true })
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: true, unique: true })
   userId: Types.ObjectId;
 
   @Prop({ type: String, enum: SubscriptionTier, default: SubscriptionTier.FREE })
@@ -72,4 +72,3 @@ export class Subscription {
 }
 
 export const SubscriptionSchema = SchemaFactory.createForClass(Subscription);
-SubscriptionSchema.index({ userId: 1 });

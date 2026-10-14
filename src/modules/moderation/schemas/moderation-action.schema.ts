@@ -1,5 +1,5 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
-import { Document, Types } from 'mongoose';
+import { Document, Schema as MongooseSchema, Types } from 'mongoose';
 
 export type ModerationActionDocument = ModerationAction & Document;
 
@@ -10,14 +10,15 @@ export enum ModerationActionType {
   PERMANENT_BAN = 'permanent_ban',
   PHOTO_REMOVED = 'photo_removed',
   MESSAGE_REMOVED = 'message_removed',
+  SHADOW_BAN = 'shadow_ban',
 }
 
 @Schema({ timestamps: true, collection: 'moderation_actions' })
 export class ModerationAction {
-  @Prop({ type: Types.ObjectId, ref: 'User', required: true })
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: true })
   userId: Types.ObjectId;
 
-  @Prop({ type: Types.ObjectId, ref: 'Report' })
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'Report' })
   reportId?: Types.ObjectId;
 
   @Prop({ type: String, enum: ModerationActionType, required: true })

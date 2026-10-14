@@ -15,11 +15,7 @@ import { JwtAuthGuard } from '../../guards/jwt-auth.guard';
 import { CurrentUser } from '../../decorators/public.decorator';
 import { IsString, IsNotEmpty, MaxLength } from 'class-validator';
 
-class BlockReportDto {
-  @IsString()
-  @IsNotEmpty()
-  targetId: string;
-
+class ReportReasonDto {
   @IsString()
   @IsNotEmpty()
   @MaxLength(500)
@@ -67,9 +63,9 @@ export class UserController {
   async report(
     @CurrentUser('_id') userId: string,
     @Param('targetId') targetId: string,
-    @Body('reason') reason: string,
+    @Body() dto: ReportReasonDto,
   ) {
-    await this.userService.reportUser(userId, targetId, reason);
+    await this.userService.reportUser(userId, targetId, dto.reason);
   }
 
   @Delete('block/:targetId')

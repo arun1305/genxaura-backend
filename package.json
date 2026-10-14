@@ -4,19 +4,19 @@
   "description": "GenXAura NestJS Backend",
   "author": "",
   "private": true,
-  "main": "dist/apps/backend/src/main.js",
+  "main": "build/main.js",
   "scripts": {
     "build": "nest build",
-    "postbuild": "cp build/apps/backend/src/main.js build/main.js",
     "format": "prettier --write \"src/**/*.ts\"",
     "start": "nest start",
-    "start:dev": "NODE_OPTIONS=--openssl-legacy-provider nest start --watch --exec 'node build/apps/backend/src/main.js'",
+    "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",
     "start:prod": "node build/main.js",
-    "seed:admin": "ts-node -r tsconfig-paths/register src/scripts/seed-admin.ts",
+    "seed:admin": "ts-node src/scripts/seed-admin.ts",
     "test": "jest",
     "test:watch": "jest --watch",
-    "test:cov": "jest --coverage"
+    "test:cov": "jest --coverage",
+    "migrate:objectid-refs": "ts-node src/scripts/migrate-objectid-refs.ts"
   },
   "dependencies": {
     "@nestjs/common": "^10.3.0",

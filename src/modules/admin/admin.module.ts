@@ -12,6 +12,9 @@ import { Swipe, SwipeSchema } from '../swipe/schemas/swipe.schema';
 import { Match, MatchSchema } from '../match/schemas/match.schema';
 import { Message, MessageSchema } from '../chat/schemas/message.schema';
 import { Broadcast, BroadcastSchema } from './schemas/broadcast.schema';
+import { ModerationModule } from '../moderation/moderation.module';
+import { SubscriptionModule } from '../subscription/subscription.module';
+import { VerificationModule } from '../verification/verification.module';
 
 @Module({
   imports: [
@@ -25,6 +28,9 @@ import { Broadcast, BroadcastSchema } from './schemas/broadcast.schema';
       { name: Message.name, schema: MessageSchema },
       { name: Broadcast.name, schema: BroadcastSchema },
     ]),
+    ModerationModule,
+    SubscriptionModule,
+    VerificationModule,
   ],
   controllers: [AdminController, BroadcastsPublicController],
   providers: [AdminService, AdminGuard],

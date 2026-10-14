@@ -1,5 +1,5 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
-import { Document, Types } from 'mongoose';
+import { Document, Schema as MongooseSchema, Types } from 'mongoose';
 
 export type VerificationDocument = Verification & Document;
 
@@ -17,7 +17,7 @@ export enum VerificationStatus {
 
 @Schema({ timestamps: true, collection: 'verifications' })
 export class Verification {
-  @Prop({ type: Types.ObjectId, ref: 'User', required: true })
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: true })
   userId: Types.ObjectId;
 
   @Prop({ type: String, enum: VerificationType, required: true })
@@ -49,6 +49,16 @@ export class Verification {
 
   @Prop({ default: 0 })
   attemptCount: number;
+
+  // Private storage paths (never public URLs) for the selfie / ID document under review
+  @Prop()
+  selfiePath?: string;
+
+  @Prop()
+  idDocumentPath?: string;
+
+  @Prop()
+  submittedAt?: Date;
 }
 
 export const VerificationSchema = SchemaFactory.createForClass(Verification);

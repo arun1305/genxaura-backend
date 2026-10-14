@@ -1,11 +1,11 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
-import { Document, Types } from 'mongoose';
+import { Document, Schema as MongooseSchema, Types } from 'mongoose';
 
 export type NotificationPreferencesDocument = NotificationPreferences & Document;
 
 @Schema({ timestamps: true, collection: 'notification_preferences' })
 export class NotificationPreferences {
-  @Prop({ type: Types.ObjectId, ref: 'User', required: true, unique: true })
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: true, unique: true })
   userId: Types.ObjectId;
 
   // Push notification toggles
@@ -27,4 +27,3 @@ export class NotificationPreferences {
 }
 
 export const NotificationPreferencesSchema = SchemaFactory.createForClass(NotificationPreferences);
-NotificationPreferencesSchema.index({ userId: 1 });

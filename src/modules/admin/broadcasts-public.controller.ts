@@ -12,7 +12,8 @@ export class BroadcastsPublicController {
    */
   @Public()
   @Get('active')
-  getActiveBroadcasts() {
-    return this.adminService.getActiveBroadcasts();
+  async getActiveBroadcasts() {
+    const broadcasts = await this.adminService.getActiveBroadcasts();
+    return { success: true, data: broadcasts };
   }
 }

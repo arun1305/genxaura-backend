@@ -4,7 +4,6 @@ import {
   Post,
   Body,
   UseGuards,
-  BadRequestException,
   Delete,
   Param,
 } from '@nestjs/common';
@@ -18,34 +17,63 @@ import {
 import { SubscriptionTier } from './schemas/subscription.schema';
 import { JwtAuthGuard } from '../../guards/jwt-auth.guard';
 import { CurrentUser } from '../../decorators/public.decorator';
-import { IsEnum, IsNumber, IsOptional, IsString, Min, IsBoolean } from 'class-validator';
+import {
+  IsBoolean,
+  IsIn,
+  IsInt,
+  IsLatitude,
+  IsLongitude,
+  IsMongoId,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  Max,
+  MaxLength,
+  Min,
+} from 'class-validator';
+import { PurchasePlatform } from './purchase-verification.service';
 
-class ActivateDto {
-  @IsEnum(SubscriptionTier)
-  tier: SubscriptionTier;
-
-  @IsNumber()
-  @Min(1)
-  durationDays: number;
+/** Proof of payment from the App Store / Google Play — required for every purchase. */
+class PurchaseProofDto {
+  @IsIn(['ios', 'android'])
+  platform: PurchasePlatform;
 
   @IsString()
-  @IsOptional()
-  transactionId?: string;
+  @IsNotEmpty()
+  @MaxLength(100_000)
+  receipt: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(200)
+  transactionId: string;
+}
+
+class ActivateDto extends PurchaseProofDto {
+  @IsIn([SubscriptionTier.GOLD, SubscriptionTier.PLATINUM])
+  tier: SubscriptionTier;
+
+  @IsInt()
+  @Min(1)
+  @Max(365)
+  durationDays: number;
 }
 
 class PassportDto {
-  @IsNumber()
+  @IsLatitude()
   lat: number;
 
-  @IsNumber()
+  @IsLongitude()
   lng: number;
 
   @IsString()
   @IsOptional()
+  @MaxLength(100)
   city?: string;
 
   @IsString()
   @IsOptional()
+  @MaxLength(100)
   country?: string;
 }
 
@@ -54,29 +82,20 @@ class IncognitoDto {
   enabled: boolean;
 }
 
-class PurchasePackDto {
-  @IsNumber()
+class PurchasePackDto extends PurchaseProofDto {
+  @IsInt()
   @Min(0)
   packIndex: number;
-
-  @IsString()
-  @IsOptional()
-  transactionId?: string;
 }
 
 class SendRoseDto {
-  @IsString()
+  @IsMongoId()
   toUserId: string;
 
   @IsString()
   @IsOptional()
+  @MaxLength(200)
   message?: string;
-}
-
-class PurchaseWithTransactionDto {
-  @IsString()
-  @IsOptional()
-  transactionId?: string;
 }
 
 @Controller('subscription')
@@ -90,34 +109,24 @@ export class SubscriptionController {
     return { success: true, data: status };
   }
 
-  // In production this would validate an Apple/Google IAP receipt.
-  // For now it allows manual activation (useful for testing / admin grant).
+  // Grants a plan only after the store receipt is verified (see PurchaseVerificationService).
+  // Admin comps go through POST /admin/users/:userId/subscription.
   @Post('activate')
   async activate(@CurrentUser('_id') userId: string, @Body() dto: ActivateDto) {
-    const sub = await this.subscriptionService.activateSubscription(
-      userId, dto.tier, dto.durationDays, dto.transactionId,
-    );
+    const sub = await this.subscriptionService.activateSubscription(userId, dto.tier, dto.durationDays, dto);
     return { success: true, data: { tier: sub.tier, expiresAt: sub.expiresAt } };
   }
 
   @Post('boost')
   async activateBoost(@CurrentUser('_id') userId: string) {
-    try {
-      const result = await this.subscriptionService.activateBoost(userId);
-      return { success: true, data: result };
-    } catch (err) {
-      throw new BadRequestException(err.message);
-    }
+    const result = await this.subscriptionService.activateBoost(userId);
+    return { success: true, data: result };
   }
 
   @Post('passport')
   async setPassport(@CurrentUser('_id') userId: string, @Body() dto: PassportDto) {
-    try {
-      await this.subscriptionService.setPassportLocation(userId, dto);
-      return { success: true };
-    } catch (err) {
-      throw new BadRequestException(err.message);
-    }
+    await this.subscriptionService.setPassportLocation(userId, dto);
+    return { success: true };
   }
 
   @Delete('passport')
@@ -128,12 +137,8 @@ export class SubscriptionController {
 
   @Post('incognito')
   async setIncognito(@CurrentUser('_id') userId: string, @Body() dto: IncognitoDto) {
-    try {
-      await this.subscriptionService.setIncognitoMode(userId, dto.enabled);
-      return { success: true };
-    } catch (err) {
-      throw new BadRequestException(err.message);
-    }
+    await this.subscriptionService.setIncognitoMode(userId, dto.enabled);
+    return { success: true };
   }
 
   // ── Shop catalog ─────────────────────────────────────────────────────
@@ -151,38 +156,38 @@ export class SubscriptionController {
     };
   }
 
-  // ── Super Like packs ─────────────────────────────────────────────────
+  // ── Purchases (receipt required) ─────────────────────────────────────
 
   @Post('purchase/super-likes')
   async buySuperLikes(@CurrentUser('_id') userId: string, @Body() dto: PurchasePackDto) {
-    try {
-      const result = await this.subscriptionService.purchaseSuperLikePack(userId, dto.packIndex, dto.transactionId);
-      return { success: true, data: result };
-    } catch (err) {
-      throw new BadRequestException(err.message);
-    }
+    const result = await this.subscriptionService.purchaseSuperLikePack(userId, dto.packIndex, dto);
+    return { success: true, data: result };
   }
-
-  // ── Rose packs ───────────────────────────────────────────────────────
 
   @Post('purchase/roses')
   async buyRoses(@CurrentUser('_id') userId: string, @Body() dto: PurchasePackDto) {
-    try {
-      const result = await this.subscriptionService.purchaseRosePack(userId, dto.packIndex, dto.transactionId);
-      return { success: true, data: result };
-    } catch (err) {
-      throw new BadRequestException(err.message);
-    }
+    const result = await this.subscriptionService.purchaseRosePack(userId, dto.packIndex, dto);
+    return { success: true, data: result };
   }
+
+  @Post('purchase/boost')
+  async buyBoost(@CurrentUser('_id') userId: string, @Body() dto: PurchaseProofDto) {
+    const result = await this.subscriptionService.purchaseBoost(userId, dto);
+    return { success: true, data: result };
+  }
+
+  @Post('purchase/spotlight')
+  async buySpotlight(@CurrentUser('_id') userId: string, @Body() dto: PurchaseProofDto) {
+    const result = await this.subscriptionService.purchaseSpotlight(userId, dto);
+    return { success: true, data: result };
+  }
+
+  // ── Roses ────────────────────────────────────────────────────────────
 
   @Post('roses/send')
   async sendRose(@CurrentUser('_id') userId: string, @Body() dto: SendRoseDto) {
-    try {
-      await this.subscriptionService.sendRose(userId, dto.toUserId, dto.message);
-      return { success: true };
-    } catch (err) {
-      throw new BadRequestException(err.message);
-    }
+    await this.subscriptionService.sendRose(userId, dto.toUserId, dto.message);
+    return { success: true };
   }
 
   @Get('roses/received')
@@ -198,29 +203,5 @@ export class SubscriptionController {
   ) {
     await this.subscriptionService.markRoseSeen(userId, fromUserId);
     return { success: true };
-  }
-
-  // ── Extra Boost (purchase) ────────────────────────────────────────────
-
-  @Post('purchase/boost')
-  async buyBoost(@CurrentUser('_id') userId: string, @Body() dto: PurchaseWithTransactionDto) {
-    try {
-      const result = await this.subscriptionService.purchaseBoost(userId, dto.transactionId);
-      return { success: true, data: result };
-    } catch (err) {
-      throw new BadRequestException(err.message);
-    }
-  }
-
-  // ── Spotlight ─────────────────────────────────────────────────────────
-
-  @Post('purchase/spotlight')
-  async buySpotlight(@CurrentUser('_id') userId: string, @Body() dto: PurchaseWithTransactionDto) {
-    try {
-      const result = await this.subscriptionService.purchaseSpotlight(userId, dto.transactionId);
-      return { success: true, data: result };
-    } catch (err) {
-      throw new BadRequestException(err.message);
-    }
   }
 }

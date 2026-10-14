@@ -1,5 +1,5 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
-import { Document, Types } from 'mongoose';
+import { Document, Schema as MongooseSchema, Types } from 'mongoose';
 
 export type SwipeDocument = Swipe & Document;
 
@@ -11,10 +11,10 @@ export enum SwipeType {
 
 @Schema({ timestamps: true, collection: 'swipes' })
 export class Swipe {
-  @Prop({ type: Types.ObjectId, ref: 'User', required: true })
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: true })
   fromUser: Types.ObjectId;
 
-  @Prop({ type: Types.ObjectId, ref: 'User', required: true })
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: true })
   toUser: Types.ObjectId;
 
   @Prop({ type: String, enum: SwipeType, required: true })

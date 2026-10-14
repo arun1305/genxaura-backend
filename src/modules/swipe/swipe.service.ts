@@ -1,10 +1,11 @@
-import { Injectable, BadRequestException, NotFoundException, ForbiddenException } from '@nestjs/common';
+import { Injectable, BadRequestException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { Swipe, SwipeDocument, SwipeType } from './schemas/swipe.schema';
-import { Match, MatchDocument } from '../match/schemas/match.schema';
+import { Match, MatchDocument, matchPairKey } from '../match/schemas/match.schema';
 import { NotificationService } from '../notification/notification.service';
 import { SubscriptionService } from '../subscription/subscription.service';
+import { UserAccessService } from '../../common/safety/user-access.service';
 import { CreateSwipeDto } from './dto/swipe.dto';
 
 @Injectable()
@@ -14,6 +15,7 @@ export class SwipeService {
     @InjectModel(Match.name) private matchModel: Model<MatchDocument>,
     private notificationService: NotificationService,
     private subscriptionService: SubscriptionService,
+    private userAccess: UserAccessService,
   ) {}
 
   async swipe(
@@ -24,40 +26,40 @@ export class SwipeService {
       throw new BadRequestException('Cannot swipe on yourself');
     }
 
-    // Enforce tier limits
-    if (dto.type === SwipeType.LIKE) {
-      const check = await this.subscriptionService.canLike(fromUserId);
-      if (!check.allowed) throw new ForbiddenException(check.reason);
-    }
-    if (dto.type === SwipeType.SUPERLIKE) {
-      const check = await this.subscriptionService.canSuperLike(fromUserId);
-      if (!check.allowed) throw new ForbiddenException(check.reason);
-    }
+    // Target must exist, be in good standing and have no block relationship with us
+    await this.userAccess.assertCanInteract(fromUserId, dto.toUserId);
+
+    // Enforce tier limits atomically (check + consume in one step)
+    if (dto.type === SwipeType.LIKE) await this.subscriptionService.consumeLike(fromUserId);
+    if (dto.type === SwipeType.SUPERLIKE) await this.subscriptionService.consumeSuperLike(fromUserId);
 
     const fromId = new Types.ObjectId(fromUserId);
     const toId = new Types.ObjectId(dto.toUserId);
 
-    // Upsert the swipe (handles re-swipes gracefully)
-    await this.swipeModel.findOneAndUpdate(
-      { fromUser: fromId, toUser: toId },
-      { type: dto.type },
-      { upsert: true },
-    );
+    try {
+      // Upsert the swipe (handles re-swipes gracefully)
+      await this.swipeModel.findOneAndUpdate(
+        { fromUser: fromId, toUser: toId },
+        { type: dto.type },
+        { upsert: true },
+      );
+    } catch (err) {
+      if (dto.type !== SwipeType.NOPE) {
+        await this.subscriptionService.refundSwipe(fromUserId, dto.type).catch(() => {});
+      }
+      throw err;
+    }
 
-    // Only check for match on like/superlike
     if (dto.type === SwipeType.NOPE) {
       return { matched: false };
     }
 
-    // Increment usage counters after successful swipe
-    if (dto.type === SwipeType.LIKE) {
-      this.subscriptionService.incrementLikes(fromUserId).catch(() => {});
-    } else if (dto.type === SwipeType.SUPERLIKE) {
-      this.subscriptionService.incrementSuperLikes(fromUserId).catch(() => {});
+    // Notify the recipient (fire-and-forget; services check tier + preferences)
+    if (dto.type === SwipeType.SUPERLIKE) {
+      this.notificationService.sendSuperLikeNotification(fromUserId, dto.toUserId).catch(() => {});
+    } else {
+      this.notificationService.sendLikedYouNotification(fromUserId, dto.toUserId).catch(() => {});
     }
-
-    // Notify recipient of the like (Gold/Platinum only — service checks tier internally)
-    this.notificationService.sendLikedYouNotification(fromUserId, dto.toUserId).catch(() => {});
 
     // Check if the other user already liked us
     const reverseSwipe = await this.swipeModel.findOne({
@@ -68,39 +70,62 @@ export class SwipeService {
 
     if (!reverseSwipe) return { matched: false };
 
-    // Check if match already exists
+    // An existing match is reused; one that was ended (unmatch/block) is never revived
     const existingMatch = await this.matchModel.findOne({
       users: { $all: [fromId, toId] },
     });
+    if (existingMatch) {
+      return existingMatch.isActive
+        ? { matched: true, matchId: existingMatch._id.toString() }
+        : { matched: false };
+    }
 
-    if (existingMatch) return { matched: true, matchId: existingMatch._id.toString() };
+    // Create the match atomically keyed on the user pair
+    const pairKey = matchPairKey(fromUserId, dto.toUserId);
+    let match: MatchDocument;
+    let created = false;
+    try {
+      const result = await this.matchModel.findOneAndUpdate(
+        { pairKey },
+        {
+          $setOnInsert: {
+            users: [fromId, toId],
+            pairKey,
+            isSuperLike: dto.type === SwipeType.SUPERLIKE || reverseSwipe.type === SwipeType.SUPERLIKE,
+            isActive: true,
+          },
+        },
+        { upsert: true, new: true, includeResultMetadata: true },
+      );
+      match = result.value;
+      created = !result.lastErrorObject?.updatedExisting;
+    } catch (err) {
+      // The other user's simultaneous like created it first
+      if (err?.code !== 11000) throw err;
+      match = await this.matchModel.findOne({ pairKey });
+    }
 
-    // Create new match!
-    const match = await this.matchModel.create({
-      users: [fromId, toId],
-      isSuperLike: dto.type === SwipeType.SUPERLIKE || reverseSwipe.type === SwipeType.SUPERLIKE,
-    });
-
-    // Fire-and-forget notifications
-    this.notificationService
-      .sendMatchNotification(fromUserId, dto.toUserId, match._id.toString())
-      .catch(() => {});
+    if (created) {
+      this.notificationService
+        .sendMatchNotification(fromUserId, dto.toUserId, match._id.toString())
+        .catch(() => {});
+    }
 
     return { matched: true, matchId: match._id.toString() };
   }
 
   async undoSwipe(fromUserId: string): Promise<{ restored: boolean; toUserId?: string }> {
-    const check = await this.subscriptionService.canUndo(fromUserId);
-    if (!check.allowed) throw new ForbiddenException(check.reason);
-
     const fromId = new Types.ObjectId(fromUserId);
 
-    const lastSwipe = await this.swipeModel.findOne({ fromUser: fromId }).sort({ createdAt: -1 });
+    // updatedAt reflects re-swipes, createdAt does not
+    const lastSwipe = await this.swipeModel.findOne({ fromUser: fromId }).sort({ updatedAt: -1 });
     if (!lastSwipe) return { restored: false };
+
+    await this.subscriptionService.consumeUndo(fromUserId);
 
     const toId = lastSwipe.toUser;
 
-    // Remove any match created in the last 60 seconds between these two users
+    // Remove a match created by this swipe in the last 60 seconds
     if (lastSwipe.type !== SwipeType.NOPE) {
       const recentCutoff = new Date(Date.now() - 60_000);
       await this.matchModel.deleteOne({
@@ -110,7 +135,6 @@ export class SwipeService {
     }
 
     await this.swipeModel.deleteOne({ _id: lastSwipe._id });
-    this.subscriptionService.incrementUndos(fromUserId).catch(() => {});
 
     return { restored: true, toUserId: toId.toString() };
   }

@@ -21,11 +21,18 @@ export class NotificationPreferencesService {
   ) {}
 
   async getOrCreate(userId: string): Promise<NotificationPreferencesDocument> {
-    let prefs = await this.prefModel.findOne({ userId: new Types.ObjectId(userId) });
-    if (!prefs) {
-      prefs = await this.prefModel.create({ userId: new Types.ObjectId(userId) });
+    const uid = new Types.ObjectId(userId);
+    try {
+      return await this.prefModel.findOneAndUpdate(
+        { userId: uid },
+        { $setOnInsert: { userId: uid } },
+        { upsert: true, new: true, setDefaultsOnInsert: true },
+      );
+    } catch (err) {
+      // Concurrent first access raced on the unique index — read the winner's document
+      if (err?.code !== 11000) throw err;
+      return this.prefModel.findOne({ userId: uid });
     }
-    return prefs;
   }
 
   async update(userId: string, updates: Partial<NotificationPreferences>): Promise<NotificationPreferencesDocument> {

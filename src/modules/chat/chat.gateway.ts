@@ -7,21 +7,22 @@ import {
   OnGatewayInit,
   MessageBody,
   ConnectedSocket,
-  WsException,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
-import { UseGuards, Logger } from '@nestjs/common';
+import { Logger } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
-import { ChatService, SendMessageDto } from './chat.service';
+import { Model, Types } from 'mongoose';
+import { ChatService } from './chat.service';
 import { NotificationService } from '../notification/notification.service';
 import { ModerationService } from '../moderation/moderation.service';
 import { FlagSeverity } from '../moderation/schemas/text-flag.schema';
 import { User, UserDocument } from '../user/schemas/user.schema';
 import { Profile, ProfileDocument } from '../profile/schemas/profile.schema';
+import { Match, MatchDocument } from '../match/schemas/match.schema';
 import { MessageType } from './schemas/message.schema';
+import { isAccountUsable, ACCOUNT_SUSPENDED } from '../../common/utils/account-status';
 
 interface AuthSocket extends Socket {
   data: {
@@ -29,6 +30,8 @@ interface AuthSocket extends Socket {
     user: any;
   };
 }
+
+type Ack = { ok: true; [key: string]: any } | { ok: false; error: string };
 
 @WebSocketGateway({
   namespace: '/chat',
@@ -52,6 +55,7 @@ export class ChatGateway
     private configService: ConfigService,
     @InjectModel(User.name) private userModel: Model<UserDocument>,
     @InjectModel(Profile.name) private profileModel: Model<ProfileDocument>,
+    @InjectModel(Match.name) private matchModel: Model<MatchDocument>,
   ) {}
 
   afterInit() {
@@ -60,44 +64,48 @@ export class ChatGateway
 
   // ── Connection lifecycle ──────────────────────────────────────────
   async handleConnection(client: AuthSocket) {
+    let payload: any;
     try {
       const token =
         client.handshake.auth?.token ||
         client.handshake.headers?.authorization?.replace('Bearer ', '');
-
       if (!token) throw new Error('No token provided');
-
-      const payload = this.jwtService.verify(token, {
+      payload = this.jwtService.verify(token, {
         secret: this.configService.get<string>('JWT_SECRET'),
       });
-
-      client.data.userId = payload.sub;
-      client.data.user = payload;
-
-      // Track online
-      if (!this.onlineUsers.has(payload.sub)) {
-        this.onlineUsers.set(payload.sub, new Set());
-      }
-      this.onlineUsers.get(payload.sub).add(client.id);
-
-      // Join personal room for direct delivery
-      client.join(`user:${payload.sub}`);
-
-      // Update last active
-      await this.userModel.findByIdAndUpdate(payload.sub, {}).catch(() => {});
-      await this.profileModel
-        .findOneAndUpdate({ userId: payload.sub }, { lastActive: new Date() })
-        .catch(() => {});
-
-      this.logger.log(`✅ Client connected: ${client.id} (user: ${payload.sub})`);
-
-      // Broadcast online status to matches
-      client.broadcast.emit('user:online', { userId: payload.sub });
     } catch (err) {
-      this.logger.warn(`❌ Unauthorized connection attempt: ${err.message}`);
-      client.emit('error', { message: 'Authentication failed' });
-      client.disconnect(true);
+      return this.rejectConnection(client, 'TOKEN_INVALID', 'Authentication failed');
     }
+
+    // Banned / deactivated / deleted accounts can't connect, whatever their token says
+    const user = await this.userModel
+      .findById(payload.sub)
+      .select('isActive isBanned banExpiresAt')
+      .lean()
+      .catch(() => null);
+    if (!user) return this.rejectConnection(client, 'TOKEN_INVALID', 'Authentication failed');
+    if (!isAccountUsable(user)) return this.rejectConnection(client, ACCOUNT_SUSPENDED, 'Account suspended');
+
+    const userId = payload.sub;
+    client.data.userId = userId;
+    client.data.user = payload;
+
+    if (!this.onlineUsers.has(userId)) {
+      this.onlineUsers.set(userId, new Set());
+    }
+    this.onlineUsers.get(userId).add(client.id);
+
+    // Personal room for direct delivery
+    client.join(`user:${userId}`);
+
+    await this.profileModel
+      .findOneAndUpdate({ userId: new Types.ObjectId(userId) }, { lastActive: new Date() })
+      .catch(() => {});
+
+    this.logger.log(`✅ Client connected: ${client.id} (user: ${userId})`);
+
+    // Presence goes to matches only
+    await this.emitToMatches(userId, 'user:online', { userId });
   }
 
   async handleDisconnect(client: AuthSocket) {
@@ -108,10 +116,7 @@ export class ChatGateway
         sockets.delete(client.id);
         if (sockets.size === 0) {
           this.onlineUsers.delete(userId);
-          client.broadcast.emit('user:offline', {
-            userId,
-            lastSeen: new Date(),
-          });
+          await this.emitToMatches(userId, 'user:offline', { userId, lastSeen: new Date() });
         }
       }
     }
@@ -123,10 +128,16 @@ export class ChatGateway
   async handleJoinMatch(
     @ConnectedSocket() client: AuthSocket,
     @MessageBody() data: { matchId: string },
-  ) {
-    client.join(`match:${data.matchId}`);
-    this.logger.debug(`User ${client.data.userId} joined match room: ${data.matchId}`);
-    return { event: 'joined', matchId: data.matchId };
+  ): Promise<Ack> {
+    try {
+      const userId = client.data.userId;
+      if (!userId) return { ok: false, error: 'Unauthorized' };
+      await this.chatService.getParticipantMatch(data?.matchId, userId);
+      client.join(`match:${data.matchId}`);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
   }
 
   @SubscribeMessage('leave_match')
@@ -134,7 +145,7 @@ export class ChatGateway
     @ConnectedSocket() client: AuthSocket,
     @MessageBody() data: { matchId: string },
   ) {
-    client.leave(`match:${data.matchId}`);
+    if (data?.matchId) client.leave(`match:${data.matchId}`);
   }
 
   // ── Send Message ──────────────────────────────────────────────────
@@ -147,47 +158,44 @@ export class ChatGateway
       content: string;
       type?: MessageType;
       mediaUrl?: string;
+      clientId?: string;
     },
-  ) {
+  ): Promise<Ack> {
     try {
       const userId = client.data.userId;
-      if (!userId) throw new WsException('Unauthorized');
+      if (!userId) return { ok: false, error: 'Unauthorized' };
 
-      const dto: SendMessageDto = {
-        matchId: data.matchId,
+      const type = data?.type || MessageType.TEXT;
+      const { message, recipientId } = await this.chatService.sendMessage({
+        matchId: data?.matchId,
         senderId: userId,
-        content: data.content,
-        type: data.type || MessageType.TEXT,
-        mediaUrl: data.mediaUrl,
-      };
+        content: data?.content,
+        type,
+        mediaUrl: data?.mediaUrl,
+      });
 
-      const message = await this.chatService.sendMessage(dto);
-
-      // Get sender profile for enriched payload
       const senderProfile = await this.profileModel
-        .findOne({ userId })
+        .findOne({ userId: new Types.ObjectId(userId) })
         .select('name photos')
         .lean();
 
       const payload = {
         ...message.toObject(),
         senderProfile,
+        clientId: typeof data.clientId === 'string' ? data.clientId.slice(0, 100) : undefined,
       };
 
-      // Broadcast to all in the match room (including sender)
-      this.server.to(`match:${data.matchId}`).emit('receive_message', payload);
+      // Deliver to the match room (sender included) and the recipient's personal room,
+      // so the recipient gets it even before opening the conversation.
+      this.server.to(`match:${data.matchId}`).to(`user:${recipientId}`).emit('receive_message', payload);
 
-      // ── Text Moderation ────────────────────────────────────────────
-      // Only check TEXT messages, not images/GIFs
-      if ((data.type || MessageType.TEXT) === MessageType.TEXT && data.content?.trim()) {
-        // Determine recipient from match room members (fire-and-forget)
+      // ── Text moderation (fire-and-forget) ─────────────────────────
+      if (type === MessageType.TEXT) {
         this.moderationService
-          .flagMessage(userId, '', data.matchId, message._id.toString(), data.content)
+          .flagMessage(userId, recipientId, data.matchId, message._id.toString(), message.content)
           .then(({ flagged, severity }) => {
-            // Only notify recipient on MEDIUM+ severity
             if (flagged && (severity === FlagSeverity.HIGH || severity === FlagSeverity.MEDIUM)) {
-              // Emit "does this bother you?" to everyone in the match room except sender
-              client.to(`match:${data.matchId}`).emit('message_flagged', {
+              this.server.to(`user:${recipientId}`).emit('message_flagged', {
                 matchId: data.matchId,
                 messageId: message._id,
                 severity,
@@ -195,18 +203,20 @@ export class ChatGateway
               });
             }
           })
+          .catch((err) => this.logger.warn(`Text moderation failed: ${err?.message}`));
+      }
+
+      // Push notification only when the recipient has no open socket
+      if (!this.isUserOnline(recipientId)) {
+        this.notificationService
+          .sendMessageNotification(userId, data.matchId, message.content, type)
           .catch(() => {});
       }
 
-      // Push notification to offline users in match
-      this.notificationService
-        .sendMessageNotification(userId, data.matchId, data.content, data.type)
-        .catch(() => {});
-
-      return { event: 'message_sent', messageId: message._id };
+      return { ok: true, message: payload };
     } catch (err) {
-      this.logger.error('send_message error:', err);
-      client.emit('error', { message: err.message });
+      this.logger.debug(`send_message refused: ${err.message}`);
+      return { ok: false, error: err.message };
     }
   }
 
@@ -217,13 +227,13 @@ export class ChatGateway
     @MessageBody() data: { matchId: string; isTyping: boolean },
   ) {
     const userId = client.data.userId;
-    if (!userId) return;
+    // Only members who passed join_match can signal typing
+    if (!userId || !data?.matchId || !client.rooms.has(`match:${data.matchId}`)) return;
 
-    // Broadcast to others in the match room (not the sender)
     client.to(`match:${data.matchId}`).emit('typing', {
       matchId: data.matchId,
       userId,
-      isTyping: data.isTyping,
+      isTyping: !!data.isTyping,
     });
   }
 
@@ -237,10 +247,9 @@ export class ChatGateway
       const userId = client.data.userId;
       if (!userId) return;
 
-      const messageIds = await this.chatService.markAsRead(data.matchId, userId);
+      const messageIds = await this.chatService.markAsRead(data?.matchId, userId);
 
       if (messageIds.length > 0) {
-        // Notify other party their messages were read
         client.to(`match:${data.matchId}`).emit('read_receipt', {
           matchId: data.matchId,
           messageIds,
@@ -249,30 +258,60 @@ export class ChatGateway
         });
       }
     } catch (err) {
-      this.logger.error('read_receipt error:', err);
+      this.logger.debug(`read_receipt refused: ${err.message}`);
     }
   }
 
-  // ── Online Status Query ───────────────────────────────────────────
+  // ── Online Status Query (matches only) ────────────────────────────
   @SubscribeMessage('check_online')
-  handleCheckOnline(
+  async handleCheckOnline(
     @ConnectedSocket() client: AuthSocket,
     @MessageBody() data: { userIds: string[] },
   ) {
-    const onlineStatuses = data.userIds.reduce((acc, uid) => {
-      acc[uid] = this.onlineUsers.has(uid);
-      return acc;
-    }, {} as Record<string, boolean>);
+    const userId = client.data.userId;
+    const requested = Array.isArray(data?.userIds) ? data.userIds.slice(0, 200).map(String) : [];
+    if (!userId || requested.length === 0) return { event: 'online_statuses', data: {} };
+
+    const matchedIds = new Set(await this.getMatchedUserIds(userId));
+    const onlineStatuses = requested
+      .filter((uid) => matchedIds.has(uid))
+      .reduce((acc, uid) => {
+        acc[uid] = this.onlineUsers.has(uid);
+        return acc;
+      }, {} as Record<string, boolean>);
 
     return { event: 'online_statuses', data: onlineStatuses };
   }
 
-  // ── Helper: emit to specific user ────────────────────────────────
+  // ── Helpers ───────────────────────────────────────────────────────
   emitToUser(userId: string, event: string, data: any) {
     this.server.to(`user:${userId}`).emit(event, data);
   }
 
   isUserOnline(userId: string): boolean {
     return this.onlineUsers.has(userId);
+  }
+
+  private rejectConnection(client: AuthSocket, code: string, message: string) {
+    this.logger.warn(`❌ Rejected socket ${client.id}: ${code}`);
+    client.emit('auth_error', { code, message });
+    client.disconnect(true);
+  }
+
+  private async getMatchedUserIds(userId: string): Promise<string[]> {
+    const uid = new Types.ObjectId(userId);
+    const matches = await this.matchModel.find({ users: uid, isActive: true }).select('users').lean();
+    return matches
+      .map((m) => m.users.find((u) => u.toString() !== userId)?.toString())
+      .filter(Boolean);
+  }
+
+  private async emitToMatches(userId: string, event: string, data: any) {
+    try {
+      const others = await this.getMatchedUserIds(userId);
+      if (others.length) this.server.to(others.map((id) => `user:${id}`)).emit(event, data);
+    } catch (err) {
+      this.logger.warn(`Presence broadcast failed: ${err?.message}`);
+    }
   }
 }

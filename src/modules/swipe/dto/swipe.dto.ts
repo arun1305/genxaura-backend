@@ -1,10 +1,9 @@
 // ── swipe.dto.ts ──────────────────────────────────────────────────────
-import { IsEnum, IsString, IsNotEmpty } from 'class-validator';
+import { IsEnum, IsMongoId } from 'class-validator';
 import { SwipeType } from '../schemas/swipe.schema';
 
 export class CreateSwipeDto {
-  @IsString()
-  @IsNotEmpty()
+  @IsMongoId()
   toUserId: string;
 
   @IsEnum(SwipeType)

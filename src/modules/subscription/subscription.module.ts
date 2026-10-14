@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { SubscriptionController } from './subscription.controller';
 import { SubscriptionService } from './subscription.service';
+import { PurchaseVerificationService } from './purchase-verification.service';
 import { Subscription, SubscriptionSchema } from './schemas/subscription.schema';
 import { Purchase, PurchaseSchema } from './schemas/purchase.schema';
 import { Rose, RoseSchema } from './schemas/rose.schema';
@@ -15,7 +16,7 @@ import { Rose, RoseSchema } from './schemas/rose.schema';
     ]),
   ],
   controllers: [SubscriptionController],
-  providers: [SubscriptionService],
+  providers: [SubscriptionService, PurchaseVerificationService],
   exports: [SubscriptionService],
 })
 export class SubscriptionModule {}

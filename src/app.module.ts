@@ -1,7 +1,8 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { MongooseModule } from '@nestjs/mongoose';
-import { ThrottlerModule } from '@nestjs/throttler';
+import { APP_GUARD } from '@nestjs/core';
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { AuthModule } from './modules/auth/auth.module';
 import { UserModule } from './modules/user/user.module';
 import { ProfileModule } from './modules/profile/profile.module';
@@ -13,7 +14,9 @@ import { SubscriptionModule } from './modules/subscription/subscription.module';
 import { ModerationModule } from './modules/moderation/moderation.module';
 import { VerificationModule } from './modules/verification/verification.module';
 import { FirebaseModule } from './common/config/firebase.module';
+import { SafetyModule } from './common/safety/safety.module';
 import { AdminModule } from './modules/admin/admin.module';
+import { AppController } from './app.controller';
 
 @Module({
   imports: [
@@ -31,9 +34,8 @@ import { AdminModule } from './modules/admin/admin.module';
     MongooseModule.forRootAsync({
       imports: [ConfigModule],
       useFactory: (configService: ConfigService) => {
-        const uri = configService.get<string>('MONGODB_URI') 
+        const uri = configService.get<string>('MONGODB_URI')
           || 'mongodb://localhost:27017/genxaura';
-        console.log('MongoDB URI:', uri);
         return {
           uri,
           connectionFactory: (connection) => {
@@ -46,11 +48,12 @@ import { AdminModule } from './modules/admin/admin.module';
       inject: [ConfigService],
     }),
 
-    // Rate Limiting
-    ThrottlerModule.forRoot([{ ttl: 60000, limit: 100 }]),
+    // Rate Limiting (applied globally via APP_GUARD below; auth routes are stricter)
+    ThrottlerModule.forRoot([{ ttl: 60000, limit: () => Number(process.env.RATE_LIMIT_PER_MIN) || 120 }]),
 
     // Feature Modules
     FirebaseModule,
+    SafetyModule,
     AuthModule,
     UserModule,
     ProfileModule,
@@ -63,5 +66,7 @@ import { AdminModule } from './modules/admin/admin.module';
     VerificationModule,
     AdminModule,
   ],
+  controllers: [AppController],
+  providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],
 })
 export class AppModule {}

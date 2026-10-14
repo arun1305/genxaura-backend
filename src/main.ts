@@ -1,31 +1,19 @@
 import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
-import { ValidationPipe } from '@nestjs/common';
 import { AppModule } from './app.module';
-import { IoAdapter } from '@nestjs/platform-socket.io';
+import { configureApp } from './app.setup';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule, {
     logger: ['log', 'error', 'warn', 'debug'],
   });
 
-  // Global prefix
-  app.setGlobalPrefix('api/v1');
+  // ConfigModule has loaded .env into process.env by now
+  for (const key of ['JWT_SECRET', 'JWT_REFRESH_SECRET']) {
+    if (!process.env[key]) throw new Error(`${key} is not set`);
+  }
 
-  // Global validation pipe
-  app.useGlobalPipes(
-    new ValidationPipe({
-      whitelist: true,
-      transform: true,
-      forbidNonWhitelisted: false,
-    }),
-  );
-
-  // CORS
-  app.enableCors({ origin: '*' });
-
-  // Socket.io adapter
-  app.useWebSocketAdapter(new IoAdapter(app));
+  configureApp(app);
 
   const port = process.env.PORT || 3000;
   await app.listen(port, '0.0.0.0');

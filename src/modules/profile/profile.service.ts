@@ -5,7 +5,7 @@ import {
   Inject,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
+import { Model, Types } from 'mongoose';
 import * as admin from 'firebase-admin';
 import { v4 as uuidv4 } from 'uuid';
 import { Profile, ProfileDocument, PhotoVerificationStatus } from './schemas/profile.schema';
@@ -16,8 +16,18 @@ import {
   ReorderPhotosDto,
 } from './dto/profile.dto';
 import { FIREBASE_ADMIN } from '../../common/config/firebase.module';
-import { calculateAge } from '@genxaura/utils';
+import { calculateAge } from '../../common/utils/age';
 import { VisionService } from '../../common/vision/vision.service';
+import { toPublicLocation } from '../../common/utils/geo';
+import { UserAccessService } from '../../common/safety/user-access.service';
+
+const MAX_PHOTOS = 6;
+
+function assertValidPreferences(prefs?: { minAge: number; maxAge: number }) {
+  if (prefs && prefs.minAge > prefs.maxAge) {
+    throw new BadRequestException('minAge must be less than or equal to maxAge');
+  }
+}
 
 @Injectable()
 export class ProfileService {
@@ -25,6 +35,7 @@ export class ProfileService {
     @InjectModel(Profile.name) private profileModel: Model<ProfileDocument>,
     @Inject(FIREBASE_ADMIN) private firebaseAdmin: typeof admin,
     private readonly visionService: VisionService,
+    private readonly userAccess: UserAccessService,
   ) {}
 
   async getMyProfile(userId: string): Promise<ProfileDocument> {
@@ -38,7 +49,9 @@ export class ProfileService {
     dto: CreateProfileDto,
   ): Promise<ProfileDocument> {
     const age = calculateAge(dto.dob);
-    if (age < 18) throw new BadRequestException('Must be 18+ to use GenXAura');
+    if (!(age >= 18)) throw new BadRequestException('Must be 18+ to use GenXAura');
+    if (age > 120) throw new BadRequestException('Invalid date of birth');
+    assertValidPreferences(dto.preferences);
 
     const locationData = dto.location
       ? {
@@ -70,6 +83,7 @@ export class ProfileService {
   }
 
   async updateProfile(userId: string, dto: UpdateProfileDto): Promise<ProfileDocument> {
+    assertValidPreferences(dto.preferences);
     const update: any = {};
 
     if (dto.name !== undefined) update.name = dto.name;
@@ -117,27 +131,30 @@ export class ProfileService {
   async uploadPhoto(
     userId: string,
     file: Express.Multer.File,
-  ): Promise<{ url: string; storagePath: string }> {
-    let profile = await this.profileModel.findOneAndUpdate(
+  ): Promise<{ url: string; storagePath: string; verificationStatus: PhotoVerificationStatus }> {
+    const profile = await this.profileModel.findOneAndUpdate(
       { userId },
       { $setOnInsert: { userId } },
       { upsert: true, new: true, setDefaultsOnInsert: true },
     );
-    if (profile.photos.length >= 6) {
-      throw new BadRequestException('Maximum 6 photos allowed');
+    if (profile.photos.length >= MAX_PHOTOS) {
+      throw new BadRequestException(`Maximum ${MAX_PHOTOS} photos allowed`);
     }
 
-    // Run AI content moderation before upload
+    // AI content moderation. If the Vision API is unavailable the photo is held for human review.
     const moderation = await this.visionService.moderateImage(
       file.buffer,
       file.mimetype,
       this.firebaseAdmin,
     );
-    if (!moderation.approved) {
+    if (moderation.checked && !moderation.approved) {
       throw new BadRequestException(
         moderation.reason || 'Photo did not pass content moderation',
       );
     }
+    const verificationStatus = moderation.checked
+      ? PhotoVerificationStatus.APPROVED
+      : PhotoVerificationStatus.PENDING;
 
     const ext = file.mimetype.split('/')[1];
     const storagePath = `photos/${userId}/${uuidv4()}.${ext}`;
@@ -158,24 +175,38 @@ export class ProfileService {
     }
     const url = `https://storage.googleapis.com/${bucket.name}/${storagePath}`;
 
-    const isFirst = profile.photos.length === 0;
-    await this.profileModel.findOneAndUpdate(
-      { userId },
-      {
-        $push: {
-          photos: {
-            url,
-            storagePath,
-            order: profile.photos.length,
-            isMain: isFirst,
-            verificationStatus: PhotoVerificationStatus.APPROVED,
+    // Atomic: only push while fewer than MAX_PHOTOS exist (guards concurrent uploads).
+    // Uploading never touches isOnboarded.
+    const updated = await this.profileModel.findOneAndUpdate(
+      { userId, [`photos.${MAX_PHOTOS - 1}`]: { $exists: false } },
+      [
+        {
+          $set: {
+            photos: {
+              $concatArrays: [
+                '$photos',
+                [
+                  {
+                    url,
+                    storagePath,
+                    order: { $size: '$photos' },
+                    isMain: { $eq: [{ $size: '$photos' }, 0] },
+                    verificationStatus,
+                  },
+                ],
+              ],
+            },
           },
         },
-        ...(isFirst && { $set: { isOnboarded: false } }),
-      },
+      ],
+      { new: true },
     );
+    if (!updated) {
+      await fileRef.delete().catch(() => {});
+      throw new BadRequestException(`Maximum ${MAX_PHOTOS} photos allowed`);
+    }
 
-    return { url, storagePath };
+    return { url, storagePath, verificationStatus };
   }
 
   async deletePhoto(userId: string, storagePath: string): Promise<void> {
@@ -209,6 +240,12 @@ export class ProfileService {
     const profile = await this.profileModel.findOne({ userId });
     if (!profile) throw new NotFoundException('Profile not found');
 
+    const current = profile.photos.map((p) => p.storagePath);
+    const requested = new Set(dto.photoOrder);
+    if (requested.size !== dto.photoOrder.length || requested.size !== current.length || !current.every((p) => requested.has(p))) {
+      throw new BadRequestException('photoOrder must list every photo exactly once');
+    }
+
     const reordered = dto.photoOrder.map((storagePath, index) => {
       const photo = profile.photos.find((p) => p.storagePath === storagePath);
       if (!photo) throw new BadRequestException(`Photo not found: ${storagePath}`);
@@ -236,9 +273,26 @@ export class ProfileService {
     return profile;
   }
 
-  async getProfileByUserId(userId: string): Promise<ProfileDocument> {
-    const profile = await this.profileModel.findOne({ userId });
+  /** Another user's profile as seen by `viewerId` — no raw coordinates, hidden when blocked/banned. */
+  async getProfileByUserId(viewerId: string, targetId: string): Promise<any> {
+    const target = new Types.ObjectId(targetId);
+    if (viewerId === targetId) return this.getMyProfile(viewerId);
+
+    if (!(await this.userAccess.canView(viewerId, targetId))) {
+      throw new NotFoundException('Profile not found');
+    }
+    const [profile, viewer] = await Promise.all([
+      this.profileModel.findOne({ userId: target }).select('-__v').lean(),
+      this.profileModel.findOne({ userId: new Types.ObjectId(viewerId) }).select('location').lean(),
+    ]);
     if (!profile) throw new NotFoundException('Profile not found');
-    return profile;
+
+    return toPublicLocation(
+      {
+        ...profile,
+        photos: profile.photos.filter((p) => p.verificationStatus !== PhotoVerificationStatus.REJECTED),
+      },
+      viewer?.location?.coordinates,
+    );
   }
 }

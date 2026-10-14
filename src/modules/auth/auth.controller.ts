@@ -7,7 +7,7 @@ import {
   HttpStatus,
   Patch,
 } from '@nestjs/common';
-import { ThrottlerGuard } from '@nestjs/throttler';
+import { Throttle } from '@nestjs/throttler';
 import { AuthService } from './auth.service';
 import {
   PhoneLoginDto,
@@ -22,8 +22,13 @@ import { Public } from '../../decorators/public.decorator';
 import { CurrentUser } from '../../decorators/public.decorator';
 import { JwtAuthGuard } from '../../guards/jwt-auth.guard';
 
+// Credential endpoints get a much tighter limit than the global one (brute-force protection).
+const AUTH_THROTTLE = {
+  default: { limit: () => Number(process.env.AUTH_RATE_LIMIT_PER_MIN) || 10, ttl: 60_000 },
+};
+
 @Controller('auth')
-@UseGuards(ThrottlerGuard)
+@Throttle(AUTH_THROTTLE)
 export class AuthController {
   constructor(private readonly authService: AuthService) {}
 
@@ -74,8 +79,8 @@ export class AuthController {
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
   async refresh(@Body() dto: RefreshTokenDto) {
-    const tokens = await this.authService.refreshTokens(dto);
-    return { success: true, data: { tokens } };
+    const result = await this.authService.refreshTokens(dto);
+    return { success: true, data: result };
   }
 
   @UseGuards(JwtAuthGuard)

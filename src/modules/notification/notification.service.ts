@@ -121,7 +121,8 @@ export class NotificationService {
     // Only send to Gold/Platinum users
     const sub = await this.subModel.findOne({ userId: new Types.ObjectId(toUserId) }).lean();
     const tier = sub?.tier || SubscriptionTier.FREE;
-    if (tier === SubscriptionTier.FREE) return;
+    const expired = sub?.expiresAt && new Date(sub.expiresAt) < new Date();
+    if (tier === SubscriptionTier.FREE || expired) return;
 
     const allowed = await this.prefsService.isAllowed(toUserId, 'likedYou');
     if (!allowed) return;

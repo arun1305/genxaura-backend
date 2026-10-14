@@ -1,5 +1,5 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
-import { Document, Types } from 'mongoose';
+import { Document, Schema as MongooseSchema, Types } from 'mongoose';
 
 export type ReportDocument = Report & Document;
 
@@ -34,10 +34,10 @@ export enum ReportSeverity {
 
 @Schema({ timestamps: true, collection: 'reports' })
 export class Report {
-  @Prop({ type: Types.ObjectId, ref: 'User', required: true })
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: true })
   reporterId: Types.ObjectId;
 
-  @Prop({ type: Types.ObjectId, ref: 'User', required: true })
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: true })
   reportedUserId: Types.ObjectId;
 
   @Prop({ type: String, enum: ReportCategory, required: true })
@@ -76,3 +76,27 @@ export const ReportSchema = SchemaFactory.createForClass(Report);
 ReportSchema.index({ reportedUserId: 1, status: 1 });
 ReportSchema.index({ reporterId: 1, reportedUserId: 1 });
 ReportSchema.index({ status: 1, severity: 1 });
+
+export const RESOLVED_REPORT_STATUSES = [
+  ReportStatus.RESOLVED_ACTION_TAKEN,
+  ReportStatus.RESOLVED_NO_VIOLATION,
+  ReportStatus.DISMISSED,
+];
+
+export const OPEN_REPORT_STATUSES = [ReportStatus.PENDING, ReportStatus.UNDER_REVIEW];
+
+/** Aggregation stage giving each report a numeric `severityRank` (critical = 0 … low = 3) for sorting. */
+export const SEVERITY_RANK_STAGE = {
+  $addFields: {
+    severityRank: {
+      $switch: {
+        branches: [
+          { case: { $eq: ['$severity', ReportSeverity.CRITICAL] }, then: 0 },
+          { case: { $eq: ['$severity', ReportSeverity.HIGH] }, then: 1 },
+          { case: { $eq: ['$severity', ReportSeverity.MEDIUM] }, then: 2 },
+        ],
+        default: 3,
+      },
+    },
+  },
+};

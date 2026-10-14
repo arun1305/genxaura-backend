@@ -16,10 +16,6 @@
     "noImplicitAny": false,
     "strictBindCallApply": false,
     "forceConsistentCasingInFileNames": false,
-    "noFallthroughCasesInSwitch": false,
-    "paths": {
-      "@genxaura/types": ["../../packages/types/index"],
-      "@genxaura/utils": ["../../packages/utils/index"]
-    }
+    "noFallthroughCasesInSwitch": false
   }
 }

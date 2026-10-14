@@ -1,5 +1,5 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
-import { Document, Types } from 'mongoose';
+import { Document, Schema as MongooseSchema, Types } from 'mongoose';
 
 export type MessageDocument = Message & Document;
 
@@ -12,10 +12,10 @@ export enum MessageType {
 
 @Schema({ timestamps: true, collection: 'messages' })
 export class Message {
-  @Prop({ type: Types.ObjectId, ref: 'Match', required: true })
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'Match', required: true })
   matchId: Types.ObjectId;
 
-  @Prop({ type: Types.ObjectId, ref: 'User', required: true })
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: true })
   senderId: Types.ObjectId;
 
   @Prop({ required: true, maxlength: 2000 })
